@@ -1013,7 +1013,7 @@ impl LinuxBackend {
                         ready: summary.ready,
                         total: summary.total,
                         rules_loaded: summary.rules_loaded,
-                        last_refresh: Some(chrono::Utc::now()),
+                        last_refresh: Some(jiff::Timestamp::now()),
                     },
                 );
                 (
@@ -1875,7 +1875,7 @@ impl PlatformBackend for LinuxBackend {
                 ready: providers.ready,
                 total: providers.total,
                 rules_loaded: providers.rules_loaded,
-                last_refresh: Some(chrono::Utc::now()),
+                last_refresh: Some(jiff::Timestamp::now()),
             },
             exit_ip,
         })

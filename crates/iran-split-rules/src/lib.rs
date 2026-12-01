@@ -3,9 +3,9 @@ mod cloud;
 mod google_search;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use ipnet::IpNet;
 use iran_split_config::{ClientId, EgressKind};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -117,8 +117,8 @@ pub fn normalize_domain(input: &str) -> Result<String, RuleError> {
 pub struct DirectRule {
     pub target: DirectTarget,
     pub resolved_ips: Vec<IpAddr>,
-    pub created_at: DateTime<Utc>,
-    pub refreshed_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub refreshed_at: Option<Timestamp>,
 }
 
 /// One user pin: a host lives in exactly one outbound and one named list.
@@ -129,8 +129,8 @@ pub struct PinnedRoute {
     #[serde(default)]
     pub list_id: Option<Uuid>,
     pub resolved_ips: Vec<IpAddr>,
-    pub created_at: DateTime<Utc>,
-    pub refreshed_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub refreshed_at: Option<Timestamp>,
 }
 
 /// A named bundle of pins with exactly one outbound. The list is the
@@ -669,7 +669,7 @@ impl RuleManager {
             }
             attach_google_search_companions(&mut document, &target, outbound, list_id);
         } else {
-            let now = Utc::now();
+            let now = Timestamp::now();
             document.pins.push(PinnedRoute {
                 target: target.clone(),
                 outbound,
@@ -846,7 +846,7 @@ impl RuleManager {
         for domain in domains {
             resolved.push((domain.clone(), self.resolver.resolve(&domain).await?));
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut current = self.document.lock().await;
         let mut document = current.clone();
         for rule in &mut document.pins {
@@ -973,7 +973,7 @@ fn attach_google_search_companions(
     if !expands_google_search_companions(domain) {
         return false;
     }
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut added = false;
     for companion in GOOGLE_SEARCH_COMPANION_DOMAINS {
         let companion_target = DirectTarget::Domain((*companion).into());
@@ -1748,7 +1748,7 @@ mod tests {
                 outbound: Outbound::Direct,
                 list_id: None,
                 resolved_ips: vec![],
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 refreshed_at: None,
             }],
             lists: vec![],
@@ -1841,7 +1841,7 @@ mod tests {
                 outbound: test_outbound(),
                 list_id: None,
                 resolved_ips: vec![],
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 refreshed_at: None,
             }],
             lists: vec![],
@@ -1948,7 +1948,7 @@ mod tests {
                 outbound: client,
                 list_id: None,
                 resolved_ips: vec![],
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 refreshed_at: None,
             }],
             lists: vec![],
@@ -1977,7 +1977,7 @@ mod tests {
                 outbound: test_outbound(),
                 list_id: None,
                 resolved_ips: vec![],
-                created_at: chrono::Utc::now(),
+                created_at: Timestamp::now(),
                 refreshed_at: None,
             }],
             lists: vec![],
@@ -2135,19 +2135,21 @@ mod tests {
     async fn load_keeps_exact_hosts_and_assigns_list_membership() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("direct-rules.json");
+        let legacy_created_at = "2026-01-02T03:04:05.123456789Z";
+        let legacy_refreshed_at = "2026-01-02T03:09:10+00:00";
         let original = serde_json::json!({
             "revision": 4,
             "rules": [
                 {
                     "target": { "kind": "domain", "value": "www.example.com" },
                     "resolved_ips": ["203.0.113.9"],
-                    "created_at": Utc::now(),
-                    "refreshed_at": null
+                    "created_at": legacy_created_at,
+                    "refreshed_at": legacy_refreshed_at
                 },
                 {
                     "target": { "kind": "domain", "value": "api.example.com" },
                     "resolved_ips": [],
-                    "created_at": Utc::now(),
+                    "created_at": Timestamp::now(),
                     "refreshed_at": null
                 }
             ],
@@ -2170,6 +2172,12 @@ mod tests {
         ));
         assert_eq!(loaded.revision, 5);
         assert!(path.with_extension("json.last-good").is_file());
+        let reloaded = RuleManager::load(&path, Arc::new(FixedResolver)).expect("reload");
+        let reloaded = reloaded.list().await;
+        assert_eq!(reloaded, loaded);
+        let saved = serde_json::to_value(&reloaded.pins[1]).expect("serialize pin");
+        assert_eq!(saved["created_at"], legacy_created_at);
+        assert_eq!(saved["refreshed_at"], "2026-01-02T03:09:10Z");
     }
 
     #[tokio::test]
@@ -2181,13 +2189,13 @@ mod tests {
             "rules": [{
                 "target": { "kind": "domain", "value": "direct.example" },
                 "resolved_ips": [],
-                "created_at": Utc::now(),
+                "created_at": Timestamp::now(),
                 "refreshed_at": null
             }],
             "vpn_rules": [{
                 "target": { "kind": "domain", "value": "vpn.example" },
                 "resolved_ips": [],
-                "created_at": Utc::now(),
+                "created_at": Timestamp::now(),
                 "refreshed_at": null
             }]
         });
@@ -2232,7 +2240,7 @@ mod tests {
                 outbound: Outbound::client(other),
                 list_id: None,
                 resolved_ips: vec![],
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 refreshed_at: None,
             }],
             lists: vec![],
@@ -2254,7 +2262,7 @@ mod tests {
                 outbound: Outbound::client(test_client()),
                 list_id: None,
                 resolved_ips: vec![],
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 refreshed_at: None,
             }],
             lists: vec![],

@@ -21,6 +21,10 @@ pin. Shipping that hostname in the production UI is undesirable; debug and
 - Resolve Happ (and other `LocalProxy` presets) with a case-insensitive
   filename match on PATH, plus well-known install paths
   (`/usr/bin/happ`, `/opt/happ/bin/Happ`, `%LOCALAPPDATA%\Happ\Happ.exe`).
+- Open Happ Desktop's official universal DMG on macOS from the client
+  catalog and card. The project publishes the same asset for Apple Silicon
+  and Intel. List the exact release URL in the preset catalog so the native
+  opener authorizes it through the shared allowlist (ADR 0075).
 - Probe `google.com` through Happ's SOCKS port when Happ is running,
   otherwise Hiddify. Other VPN probes keep the Hiddify-first order.
 - Omit `google.com` and `*.google.com` from the Diagnostics **reachability**

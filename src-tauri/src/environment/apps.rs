@@ -6,6 +6,11 @@
 use super::{classify_host, parse_endpoint, EnvironmentReport};
 use iran_split_config::{AppConfig, ClientConfig, EgressKind};
 use iran_split_core::{HelperStatus, StackPhase, StackSnapshot};
+use jiff::{
+    fmt::rfc2822::DateTimeParser,
+    tz::{Offset, TimeZone},
+    Timestamp,
+};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -294,7 +299,19 @@ pub(super) async fn binary_info(
 
 fn modified(path: &Path) -> Option<String> {
     let time = std::fs::metadata(path).ok()?.modified().ok()?;
-    Some(chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339())
+    let timestamp = Timestamp::try_from(time)
+        .inspect_err(|_| {
+            tracing::warn!(
+                event = "environment.file_timestamp_unavailable",
+                section = "environment",
+                initiator = "environment_snapshot",
+                cause = "timestamp_out_of_range",
+                trace_route = "desktop->environment_snapshot->file_timestamp",
+                "file modification time could not be represented"
+            );
+        })
+        .ok()?;
+    Some(timestamp.display_with_offset(Offset::UTC).to_string())
 }
 
 /// Reads only whitelisted keys: never profiles, subscriptions, or outbounds.
@@ -546,8 +563,19 @@ pub(super) fn parse_ovpn(text: &str, file_exists: impl Fn(&str) -> bool) -> Side
 /// Compares the local clock with an HTTP `Date` header. Only the skew and
 /// which source answered are logged.
 pub(super) async fn clock_info() -> ClockInfo {
+    let timezone = TimeZone::try_system().unwrap_or_else(|_| {
+        tracing::warn!(
+            event = "environment.clock_timezone_unavailable",
+            section = "environment",
+            initiator = "environment_snapshot",
+            cause = "system_timezone_unavailable",
+            trace_route = "desktop->environment_snapshot->clock_probe",
+            "system time zone unavailable for clock diagnostics"
+        );
+        TimeZone::UTC
+    });
     let mut info = ClockInfo {
-        utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
+        utc_offset_minutes: timezone.to_offset(Timestamp::now()).seconds() / 60,
         ..ClockInfo::default()
     };
     let Ok(client) = reqwest::Client::builder()
@@ -564,7 +592,7 @@ pub(super) async fn clock_info() -> ClockInfo {
             "http://www.msftconnecttest.com/connecttest.txt",
         ),
     ] {
-        let before = chrono::Utc::now();
+        let before = Timestamp::now();
         let Ok(response) = client.head(url).send().await else {
             continue;
         };
@@ -572,17 +600,32 @@ pub(super) async fn clock_info() -> ClockInfo {
             .headers()
             .get(reqwest::header::DATE)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
         else {
             continue;
         };
-        let after = chrono::Utc::now();
-        let midpoint = before + (after - before) / 2;
-        info.skew_seconds = Some((midpoint - date.with_timezone(&chrono::Utc)).num_seconds());
+        let Ok(skew) = clock_skew_seconds(before, Timestamp::now(), date) else {
+            tracing::info!(
+                event = "environment.clock_header_rejected",
+                section = "environment",
+                initiator = "environment_snapshot",
+                cause = "invalid_date_header",
+                trace_route = "desktop->environment_snapshot->clock_probe",
+                source = name,
+                "clock probe returned an invalid Date header"
+            );
+            continue;
+        };
+        info.skew_seconds = Some(skew);
         info.skew_source = Some(name);
         break;
     }
     info
+}
+
+fn clock_skew_seconds(before: Timestamp, after: Timestamp, date: &str) -> Result<i64, jiff::Error> {
+    let remote = DateTimeParser::new().parse_timestamp(date)?;
+    let midpoint = before + after.duration_since(before) / 2;
+    Ok(midpoint.duration_since(remote).as_secs())
 }
 
 pub(super) fn install_info(kind: &'static str) -> InstallInfo {
@@ -814,6 +857,22 @@ fn side_tunnel_findings(report: &EnvironmentReport, findings: &mut Vec<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_skew_uses_the_request_midpoint_and_http_date() {
+        let before = "1994-11-06T08:49:38.500Z".parse().unwrap();
+        let after = "1994-11-06T08:49:41.500Z".parse().unwrap();
+        assert_eq!(
+            clock_skew_seconds(before, after, "Sun, 06 Nov 1994 08:49:37 GMT").unwrap(),
+            3
+        );
+        assert_eq!(
+            clock_skew_seconds(before, after, "Sun, 06 Nov 1994 08:49:43 GMT").unwrap(),
+            -3
+        );
+        assert!(clock_skew_seconds(before, after, "not an HTTP date").is_err());
+    }
+
     #[test]
     fn disconnected_stack_exposes_a_proxy_baseline_not_handed_back() {
         let mut report = EnvironmentReport::default();

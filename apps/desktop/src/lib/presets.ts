@@ -52,7 +52,7 @@ export const PRESETS: PresetSpec[] = [
     downloads: {
       linux: "https://openvpn.net/community-downloads/",
       windows: "https://openvpn.net/community-downloads/",
-      macos: "https://openvpn.net/community-downloads/",
+      macos: "https://formulae.brew.sh/formula/openvpn",
     },
   },
   {
@@ -66,7 +66,8 @@ export const PRESETS: PresetSpec[] = [
     downloads: {
       linux: "https://www.happ.su/main/download",
       windows: "https://www.happ.su/main/download",
-      macos: "https://www.happ.su/main/download",
+      macos:
+        "https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.macOS.universal.dmg",
     },
   },
   {
@@ -145,7 +146,7 @@ export function presetById(id: PresetId): PresetSpec {
   return PRESETS.find((item) => item.id === id) ?? PRESETS[0]!;
 }
 
-/** Official vendor download page for the current desktop platform. */
+/** Download or package page for the current desktop platform. */
 export function downloadUrlFor(spec: PresetSpec, platform: string): string {
   if (platform === "windows") {
     return spec.downloads.windows;

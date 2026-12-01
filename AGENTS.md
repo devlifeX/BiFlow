@@ -71,6 +71,23 @@ If a required command fails or emits a warning from project code, fix it in the 
 
 ## Lessons
 
+- The advisory database can make an unchanged lockfile fail the gate. Update
+  vulnerable transitive crates through Cargo and replace unmaintained direct
+  dependencies. The `chrono` migration must preserve RFC 3339 strings in
+  existing rule files, cloud metadata, IPC, and diagnostic logs. Use fixed
+  timestamps from the previous format in round-trip tests. Reuse the diagnostic
+  UTC formatter because an inline formatter expanded the environment collector
+  past Clippy's function-length limit (ADR 0138).
+
+- `cfg(unix)` or a non-Windows fallback does not imply Linux desktop tools
+  are available. macOS client download buttons must hand approved URLs to
+  `/usr/bin/open`; use the Homebrew OpenVPN formula page for the CLI and
+  verify command construction without opening a browser (ADR 0075).
+- A working opener does not prove the download URL still works. Happ's
+  old download page returned HTTP 403 on macOS. Verify the publisher's
+  universal DMG through the final redirect and update both preset catalogs
+  so the frontend destination and native allowlist agree (ADR 0074).
+
 - A fixed sleep does not prove a child has installed its signal handler on a
   busy native runner. The graceful-stop fixture must read an explicit flushed
   readiness message after handler installation, keep the child alive through

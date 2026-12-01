@@ -1,4 +1,4 @@
-use chrono::Utc;
+use jiff::{tz::Offset, Timestamp};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -195,6 +195,12 @@ impl<'writer> MakeWriter<'writer> for DebugLog {
     }
 }
 
+pub(crate) fn utc_now_rfc3339() -> String {
+    Timestamp::now()
+        .display_with_offset(Offset::UTC)
+        .to_string()
+}
+
 fn sanitize_formatted_events(bytes: &[u8]) -> Vec<u8> {
     let mut sanitized = Vec::with_capacity(bytes.len());
     for raw_line in bytes.split(|byte| *byte == b'\n') {
@@ -204,7 +210,7 @@ fn sanitize_formatted_events(bytes: &[u8]) -> Vec<u8> {
         let mut event = match serde_json::from_slice::<Value>(raw_line) {
             Ok(event) => event,
             Err(error) => serde_json::json!({
-                "timestamp": Utc::now().to_rfc3339(),
+                "timestamp": utc_now_rfc3339(),
                 "level": "ERROR",
                 "message": "tracing emitted a malformed JSON event",
                 "event": "log.format_failed",
@@ -736,7 +742,18 @@ mod tests {
         assert_eq!(event["section"], "diagnostics_test");
         assert_eq!(event["initiator"], "unit_test");
         assert_eq!(event["cause"], "none");
-        assert!(event["timestamp"].is_string());
+        let timestamp = event["timestamp"].as_str().expect("timestamp string");
+        assert!(timestamp.parse::<Timestamp>().is_ok());
+    }
+
+    #[test]
+    fn malformed_event_fallback_keeps_the_explicit_utc_offset() {
+        let sanitized = sanitize_formatted_events(b"invalid JSON\n");
+        let event: Value = serde_json::from_slice(&sanitized).expect("fallback event");
+        assert_eq!(event["event"], "log.format_failed");
+        let timestamp = event["timestamp"].as_str().expect("timestamp string");
+        assert!(timestamp.ends_with("+00:00"));
+        assert!(timestamp.parse::<Timestamp>().is_ok());
     }
 
     #[test]
