@@ -23,6 +23,8 @@ already had a profile still had no in-app path to OpenVPN.
   page, including on a Windscribe card.
 - The desktop and environment snapshot check the standard Homebrew CLI paths
   for Apple Silicon and Intel Macs independently of the app's launch PATH.
+  Under `/opt/homebrew` and `/usr/local`, discovery checks both
+  `opt/openvpn/sbin/openvpn` and `sbin/openvpn`.
   Client cards refresh installation status when the window regains focus.
   On macOS the card and environment findings describe side-tunnel support
   separately from CLI presence. Homebrew discovery belongs to the desktop.
