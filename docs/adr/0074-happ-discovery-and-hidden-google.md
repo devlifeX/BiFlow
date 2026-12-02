@@ -4,6 +4,10 @@
 
 Accepted
 
+The Clients catalog opens Happ's official x64 Debian package on Linux and
+its x64 setup executable on Windows. The publisher's macOS DMG is the
+corresponding macOS destination.
+
 ## Context
 
 Connect logged `happ is not running and its executable was not found` even

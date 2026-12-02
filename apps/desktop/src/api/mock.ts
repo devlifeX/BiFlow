@@ -563,11 +563,11 @@ function guideFor(id: string): InstallGuide {
   return {
     id,
     title: linux ? "Install Hiddify on Linux" : "Install Hiddify on Windows",
-    download_url: "https://github.com/hiddify/hiddify-app/releases/latest",
+    download_url: `https://github.com/hiddify/hiddify-app/releases/download/v5.9.15/${linux ? "Hiddify-Linux-x64.AppImage" : "Hiddify-Windows-Setup-x64.exe"}`,
     steps: linux
       ? [
-          "Download Hiddify-Linux-x64-AppImage.AppImage from the official GitHub release.",
-          "chmod +x Hiddify-Linux-x64-AppImage.AppImage",
+          "Download Hiddify-Linux-x64.AppImage from the official GitHub release.",
+          "chmod +x Hiddify-Linux-x64.AppImage",
           "Move it to ~/.local/share/biflow/apps/Hiddify.AppImage",
           "Restart BiFlow and press Connect.",
         ]

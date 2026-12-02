@@ -17,15 +17,17 @@ already had a profile still had no in-app path to OpenVPN.
 - Windscribe catalog and card download rows list **Download OpenVPN** first
   (the same platform page as the OpenVPN preset), then **Get Windscribe
   config**. On macOS that link opens the Homebrew formula for the standalone
-  `openvpn` executable. On Linux and Windows it opens OpenVPN Community.
+  `openvpn` executable. On Linux it opens OpenVPN's distribution package
+  instructions. On Windows it opens the official Community installer page.
 - The amber "OpenVPN is not installed" banner always opens the OpenVPN
   page, including on a Windscribe card.
 - The URL allowlist stays derived from the preset table; Windscribe reuses
   the OpenVPN row so it cannot drift.
-- Use `/usr/bin/open` for macOS download links and check its exit status with
-  a bounded async wait. Client download buttons show a toast if the handoff
-  fails. Environment snapshots report whether the selected opener exists and
-  include `external_url_opener_missing` when it does not.
+- Use `/usr/bin/open` on macOS, `xdg-open` on Linux, and the Windows shell
+  association via PowerShell. Pass the Windows URL as process environment data.
+  Check launcher status asynchronously and show a toast when the handoff
+  fails. On Linux, a launcher still running after the wait may own the browser
+  process, so leave it running. Environment snapshots report opener availability.
 
 ## Consequences
 

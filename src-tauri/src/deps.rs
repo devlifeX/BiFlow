@@ -4,7 +4,6 @@ use flate2::read::GzDecoder;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    error::Error as _,
     fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -15,7 +14,15 @@ use tracing::{info, warn};
 
 const USER_AGENT: &str = concat!("BiFlow/", env!("CARGO_PKG_VERSION"));
 const MAX_DOWNLOAD_BYTES: usize = 180 * 1024 * 1024;
-const HIDDIFY_VERSION: &str = "v5.5.5";
+const HIDDIFY_VERSION: &str = "v5.9.15";
+const HIDDIFY_LINUX_APPIMAGE: &str = "Hiddify-Linux-x64.AppImage";
+const HIDDIFY_LINUX_SHA256: &str =
+    "07e6565e8479a6789ca6456924a91ce886e7167f83864f0ba20bc328e9b6e4cb";
+const HIDDIFY_WINDOWS_ZIP_SHA256: &str =
+    "3b1b15ba141dfc6103a6f0b11c11c845bcb3aad6fb0644376433006a31c9bcef";
+const HIDDIFY_WINDOWS_SETUP_SHA256: &str =
+    "817bf87f2d0c268f4b5c1169784ac19c5acd60d59a006e928a8c44b685997164";
+static HIDDIFY_INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const MIHOMO_VERSION: &str = "v1.19.29";
 const MIHOMO_LINUX_SHA256: &str =
     "9c397be7489538628fae781bc005e4c5b8cd7b0961b8bb2ca815c8150f193577";
@@ -273,7 +280,7 @@ pub fn install_guide(id: DependencyId) -> InstallGuide {
         (DependencyId::Hiddify, "windows") => InstallGuide {
             id: id.as_str(),
             title: "Install Hiddify on Windows".into(),
-            download_url: hiddify_windows_url(),
+            download_url: hiddify_windows_setup_url(),
             steps: vec![
                 "Open the official Hiddify release page and download Hiddify-Windows-Setup-x64.exe.".into(),
                 "Run the installer and accept the Windows permission prompt.".into(),
@@ -285,8 +292,8 @@ pub fn install_guide(id: DependencyId) -> InstallGuide {
             title: "Install Hiddify on Linux".into(),
             download_url: hiddify_linux_appimage_url(),
             steps: vec![
-                "Download Hiddify-Linux-x64-AppImage.AppImage from the official GitHub release.".into(),
-                "Make it executable: chmod +x Hiddify-Linux-x64-AppImage.AppImage".into(),
+                format!("Download {HIDDIFY_LINUX_APPIMAGE} from the official GitHub release."),
+                format!("Make it executable: chmod +x {HIDDIFY_LINUX_APPIMAGE}"),
                 "Move it to ~/.local/share/biflow/apps/Hiddify.AppImage".into(),
                 "Restart BiFlow and press Connect.".into(),
             ],
@@ -366,6 +373,7 @@ pub async fn install_dependency(
 }
 
 async fn install_hiddify(data: &Path) -> Result<PathBuf, DepsError> {
+    let _install_guard = HIDDIFY_INSTALL_LOCK.lock().await;
     if cfg!(target_os = "windows") {
         install_hiddify_windows(data).await
     } else {
@@ -375,13 +383,16 @@ async fn install_hiddify(data: &Path) -> Result<PathBuf, DepsError> {
 
 async fn install_hiddify_linux(data: &Path) -> Result<PathBuf, DepsError> {
     let bytes = download(&hiddify_linux_appimage_url()).await?;
+    verify_sha256(&bytes, HIDDIFY_LINUX_SHA256)?;
     if !is_elf(&bytes) {
         return Err(DepsError::Integrity(
             "Hiddify AppImage is not an ELF binary".into(),
         ));
     }
     let appimage = data.join("apps").join("Hiddify.AppImage");
-    write_executable(&appimage, &bytes)?;
+    let staged = tempfile::NamedTempFile::new_in(data.join("apps"))?;
+    write_executable(staged.path(), &bytes)?;
+    staged.persist(&appimage).map_err(|error| error.error)?;
     let link = data.join("bin").join("hiddify");
     if let Err(cause) = fs::remove_file(&link) {
         if cause.kind() != std::io::ErrorKind::NotFound {
@@ -400,15 +411,21 @@ async fn install_hiddify_linux(data: &Path) -> Result<PathBuf, DepsError> {
 }
 
 async fn install_hiddify_windows(data: &Path) -> Result<PathBuf, DepsError> {
-    let bytes =
-        download_first(&[hiddify_windows_portable_url(), hiddify_windows_setup_url()]).await?;
-    if is_zip(&bytes) {
-        let dest = data.join("apps").join("Hiddify");
-        extract_zip(&bytes, &dest)?;
-        return first_existing(&hiddify_candidates(data)).ok_or_else(|| {
-            DepsError::Install("Hiddify portable archive did not contain Hiddify.exe".into())
-        });
+    if let Ok(bytes) = download(&hiddify_windows_portable_url()).await {
+        verify_sha256(&bytes, HIDDIFY_WINDOWS_ZIP_SHA256)?;
+        return install_hiddify_portable(&bytes, &data.join("apps"));
     }
+    warn!(
+        event = "dependency.portable_download_failed",
+        section = "dependencies",
+        initiator = "dependency_installer",
+        cause = "portable_fetch_failed",
+        trace_route = "dependency_installer->hiddify_setup_fallback",
+        dependency_id = "hiddify",
+        "portable Hiddify download failed; fetching the setup executable"
+    );
+    let bytes = download(&hiddify_windows_setup_url()).await?;
+    verify_sha256(&bytes, HIDDIFY_WINDOWS_SETUP_SHA256)?;
     if !is_pe(&bytes) {
         return Err(DepsError::Integrity(
             "Hiddify installer is not a Windows executable".into(),
@@ -416,9 +433,10 @@ async fn install_hiddify_windows(data: &Path) -> Result<PathBuf, DepsError> {
     }
     let installer = data.join("apps").join("Hiddify-Setup.exe");
     fs::write(&installer, bytes)?;
-    let status = std::process::Command::new(&installer)
+    let status = tokio::process::Command::new(&installer)
         .args(["/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES"])
         .status()
+        .await
         .map_err(|error| DepsError::Install(error.to_string()))?;
     if !status.success() {
         std::process::Command::new(&installer).spawn().map_err(|cause| {
@@ -442,6 +460,54 @@ async fn install_hiddify_windows(data: &Path) -> Result<PathBuf, DepsError> {
     first_existing(&hiddify_candidates(data)).ok_or_else(|| {
         DepsError::Install("Hiddify installed but the executable was not found".into())
     })
+}
+
+fn install_hiddify_portable(bytes: &[u8], apps: &Path) -> Result<PathBuf, DepsError> {
+    let staging = tempfile::tempdir_in(apps)?;
+    extract_zip(bytes, staging.path())?;
+    let incoming = staging.path().join("Hiddify");
+    if !incoming.join("Hiddify.exe").is_file() {
+        return Err(DepsError::Install(
+            "Hiddify portable archive did not contain Hiddify/Hiddify.exe".into(),
+        ));
+    }
+
+    let destination = apps.join("Hiddify");
+    let backup = staging.path().join("previous");
+    let backed_up = match fs::rename(&destination, &backup) {
+        Ok(()) => true,
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => false,
+        Err(cause) => return Err(cause.into()),
+    };
+    if let Err(cause) = fs::rename(incoming, &destination) {
+        if backed_up {
+            if let Err(restore_error) = fs::rename(backup, &destination) {
+                let _retained_backup_directory = staging.keep();
+                warn!(
+                    event = "dependency.portable_restore_failed",
+                    section = "dependencies",
+                    initiator = "dependency_installer",
+                    cause = %restore_error.kind(),
+                    trace_route = "dependency_installer->hiddify_portable->restore_previous",
+                    dependency_id = "hiddify",
+                    "could not restore the previous Hiddify directory; retained the staged backup"
+                );
+            }
+        }
+        return Err(cause.into());
+    }
+    if let Err(cause) = staging.close() {
+        warn!(
+            event = "dependency.staging_cleanup_failed",
+            section = "dependencies",
+            initiator = "dependency_installer",
+            cause = %cause.kind(),
+            trace_route = "dependency_installer->hiddify_portable->staging_cleanup",
+            dependency_id = "hiddify",
+            "Hiddify was installed but its staging directory could not be removed"
+        );
+    }
+    Ok(destination.join("Hiddify.exe"))
 }
 
 async fn install_mihomo(data: &Path, bundled_dependencies: &Path) -> Result<PathBuf, DepsError> {
@@ -574,18 +640,14 @@ fn mihomo_file_name() -> &'static str {
 
 fn hiddify_linux_appimage_url() -> String {
     format!(
-        "https://github.com/hiddify/hiddify-app/releases/download/{HIDDIFY_VERSION}/Hiddify-Linux-x64-AppImage.AppImage"
-    )
-}
-
-fn hiddify_windows_url() -> String {
-    format!(
-        "https://github.com/hiddify/hiddify-app/releases/download/{HIDDIFY_VERSION}/Hiddify-Windows-Setup-x64.exe"
+        "https://github.com/hiddify/hiddify-app/releases/download/{HIDDIFY_VERSION}/{HIDDIFY_LINUX_APPIMAGE}"
     )
 }
 
 fn hiddify_windows_setup_url() -> String {
-    hiddify_windows_url()
+    format!(
+        "https://github.com/hiddify/hiddify-app/releases/download/{HIDDIFY_VERSION}/Hiddify-Windows-Setup-x64.exe"
+    )
 }
 
 fn hiddify_windows_portable_url() -> String {
@@ -666,38 +728,28 @@ async fn download_with_client(url: &str, direct: bool) -> Result<Vec<u8>, String
     if direct {
         builder = builder.no_proxy();
     }
-    let client = builder.build().map_err(|error| error_chain(&error))?;
+    let client = builder.build().map_err(download_error)?;
     let response = client
         .get(url)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| error_chain(&error))?;
+        .map_err(download_error)?;
     if response
         .content_length()
         .is_some_and(|length| length > MAX_DOWNLOAD_BYTES as u64)
     {
         return Err("download exceeded the size limit".into());
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| error_chain(&error))?;
+    let bytes = response.bytes().await.map_err(download_error)?;
     if bytes.len() > MAX_DOWNLOAD_BYTES {
         return Err("download exceeded the size limit".into());
     }
     Ok(bytes.to_vec())
 }
 
-fn error_chain(error: &reqwest::Error) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
+fn download_error(error: reqwest::Error) -> String {
+    error.without_url().to_string()
 }
 
 fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, DepsError> {
@@ -789,20 +841,25 @@ fn is_macho(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && bytes[0] == 0xcf && bytes[1] == 0xfa && bytes[2] == 0xed && bytes[3] == 0xfe
 }
 
-fn is_zip(bytes: &[u8]) -> bool {
-    bytes.len() >= 4 && bytes[0] == b'P' && bytes[1] == b'K'
-}
+const WINDOWS_URL_ENV: &str = "BIFLOW_EXTERNAL_URL";
+const WINDOWS_OPEN_URL_SCRIPT: &str = concat!(
+    "$ErrorActionPreference = 'Stop'; ",
+    "$start = New-Object System.Diagnostics.ProcessStartInfo; ",
+    "$start.FileName = $env:BIFLOW_EXTERNAL_URL; ",
+    "$start.UseShellExecute = $true; ",
+    "[void][System.Diagnostics.Process]::Start($start)"
+);
 
-fn external_url_opener(platform: &str) -> (&'static str, &'static [&'static str]) {
+fn external_url_opener(platform: &str) -> &'static str {
     match platform {
-        "macos" => ("/usr/bin/open", &[]),
-        "windows" => ("cmd.exe", &["/C", "start", ""]),
-        _ => ("xdg-open", &[]),
+        "macos" => "/usr/bin/open",
+        "windows" => "powershell.exe",
+        _ => "xdg-open",
     }
 }
 
 pub(super) fn external_url_opener_available() -> bool {
-    let (program, _) = external_url_opener(std::env::consts::OS);
+    let program = external_url_opener(std::env::consts::OS);
     if Path::new(program).is_absolute() {
         Path::new(program).is_file()
     } else {
@@ -814,11 +871,22 @@ fn external_url_command(url: &str, platform: &str) -> Result<tokio::process::Com
     if !open_url_allowed(url) {
         return Err(DepsError::Fetch("URL is not allowlisted".into()));
     }
-    let (program, args) = external_url_opener(platform);
-    let mut command = tokio::process::Command::new(program);
+    let mut command = tokio::process::Command::new(external_url_opener(platform));
+    if platform == "windows" {
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                WINDOWS_OPEN_URL_SCRIPT,
+            ])
+            .env(WINDOWS_URL_ENV, url);
+        #[cfg(windows)]
+        command.creation_flags(crate::helper_install::CREATE_NO_WINDOW);
+    } else {
+        command.arg(url);
+    }
     command
-        .args(args)
-        .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -826,24 +894,36 @@ fn external_url_command(url: &str, platform: &str) -> Result<tokio::process::Com
 }
 
 pub async fn open_allowlisted_url(url: &str) -> Result<(), DepsError> {
-    let mut command = external_url_command(url, std::env::consts::OS)?;
-    if cfg!(target_os = "macos") {
-        // Launch Services returns once it hands off the URL to the browser.
-        // Await it for failure feedback without blocking the Tauri thread.
-        let status =
-            tokio::time::timeout(Duration::from_secs(5), command.kill_on_drop(true).status())
-                .await
-                .map_err(|_| DepsError::OpenLink("browser handoff timed out".into()))?
-                .map_err(|error| DepsError::OpenLink(error.kind().to_string()))?;
-        if !status.success() {
-            return Err(DepsError::OpenLink(status.to_string()));
+    let platform = std::env::consts::OS;
+    let mut command = external_url_command(url, platform)?;
+    wait_for_browser_handoff(&mut command, platform, Duration::from_secs(5)).await
+}
+
+async fn wait_for_browser_handoff(
+    command: &mut tokio::process::Command,
+    platform: &str,
+    limit: Duration,
+) -> Result<(), DepsError> {
+    // On Linux xdg-open can become the browser process. A successful launch
+    // may therefore outlive the wait, so leave a running process alone.
+    let may_outlive_handoff = platform == "linux";
+    match tokio::time::timeout(limit, command.kill_on_drop(!may_outlive_handoff).status()).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(DepsError::OpenLink(status.to_string())),
+        Ok(Err(error)) => Err(DepsError::OpenLink(error.kind().to_string())),
+        Err(_) if may_outlive_handoff => {
+            info!(
+                event = "dependency.url_opener_still_running",
+                section = "dependencies",
+                initiator = "open_external_url",
+                cause = "linux_opener_outlived_handoff_wait",
+                trace_route = "open_external_url->xdg_open",
+                "Linux URL opener is still running after the handoff wait"
+            );
+            Ok(())
         }
-    } else {
-        command
-            .spawn()
-            .map_err(|error| DepsError::OpenLink(error.kind().to_string()))?;
+        Err(_) => Err(DepsError::OpenLink("browser handoff timed out".into())),
     }
-    Ok(())
 }
 
 fn open_url_allowed(url: &str) -> bool {
@@ -898,11 +978,11 @@ mod tests {
     }
 
     #[test]
-    fn hiddify_downloads_and_manual_guide_use_5_5_5() {
-        let release = "https://github.com/hiddify/hiddify-app/releases/download/v5.5.5";
+    fn hiddify_downloads_and_manual_guide_use_5_9_15() {
+        let release = "https://github.com/hiddify/hiddify-app/releases/download/v5.9.15";
         assert_eq!(
             hiddify_linux_appimage_url(),
-            format!("{release}/Hiddify-Linux-x64-AppImage.AppImage")
+            format!("{release}/Hiddify-Linux-x64.AppImage")
         );
         assert_eq!(
             hiddify_windows_portable_url(),
@@ -924,6 +1004,38 @@ mod tests {
     }
 
     #[test]
+    fn hiddify_portable_publishes_official_archive_layout_and_preserves_a_working_install() {
+        let archive = |entries: &[&str]| {
+            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for entry in entries {
+                writer
+                    .start_file(*entry, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(b"fixture").unwrap();
+            }
+            writer.finish().unwrap().into_inner()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let apps = root.path().join("apps");
+        let destination = apps.join("Hiddify");
+        let misplaced = destination.join("Hiddify").join("Hiddify.exe");
+        fs::create_dir_all(misplaced.parent().unwrap()).unwrap();
+        fs::write(&misplaced, b"old nested executable").unwrap();
+        let bytes = archive(&["Hiddify/Hiddify.exe", "Hiddify/data/icudtl.dat"]);
+        let installed = install_hiddify_portable(&bytes, &apps).unwrap();
+        assert_eq!(installed, destination.join("Hiddify.exe"));
+        assert_eq!(
+            first_existing(&hiddify_candidates(root.path())),
+            Some(installed.clone())
+        );
+        assert!(destination.join("data").join("icudtl.dat").is_file());
+        assert!(!misplaced.exists());
+
+        assert!(install_hiddify_portable(&archive(&["Hiddify/unrelated.exe"]), &apps).is_err());
+        assert_eq!(fs::read(installed).unwrap(), b"fixture");
+    }
+
+    #[test]
     fn opens_biflow_repository_links() {
         assert!(open_url_allowed("https://github.com/devlifeX/BiFlow"));
         assert!(open_url_allowed(
@@ -936,21 +1048,51 @@ mod tests {
     fn opens_the_platform_openvpn_download_with_the_native_launcher() {
         let downloads = iran_split_config::PresetId::Openvpn.spec().downloads;
         assert_eq!(downloads.macos, "https://formulae.brew.sh/formula/openvpn");
-        for (platform, program, args) in [
-            ("macos", "/usr/bin/open", vec![downloads.macos]),
-            ("linux", "xdg-open", vec![downloads.linux]),
-            (
-                "windows",
-                "cmd.exe",
-                vec!["/C", "start", "", downloads.windows],
-            ),
+        assert_eq!(
+            downloads.linux,
+            "https://openvpn.net/community-docs/installing-openvpn/"
+        );
+        assert_eq!(downloads.windows, "https://openvpn.net/community/");
+        for (platform, program, url) in [
+            ("macos", "/usr/bin/open", downloads.macos),
+            ("linux", "xdg-open", downloads.linux),
+            ("windows", "powershell.exe", downloads.windows),
         ] {
-            let url = args.last().expect("download URL");
             let command = external_url_command(url, platform).expect("catalog URL is allowed");
             assert_eq!(command.as_std().get_program(), program);
-            assert!(command.as_std().get_args().eq(args));
+            if platform == "windows" {
+                assert!(command.as_std().get_args().eq([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    WINDOWS_OPEN_URL_SCRIPT,
+                ]));
+                assert!(command.as_std().get_envs().any(|(name, value)| {
+                    name == WINDOWS_URL_ENV && value.is_some_and(|value| value == url)
+                }));
+            } else {
+                assert!(command.as_std().get_args().eq([url]));
+            }
             assert!(external_url_command("https://example.com/openvpn", platform).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn browser_handoff_reports_a_nonzero_exit_status() {
+        let mut command = if cfg!(windows) {
+            let mut command = tokio::process::Command::new("powershell.exe");
+            command.args(["-NoProfile", "-NonInteractive", "-Command", "exit 7"]);
+            command
+        } else {
+            let mut command = tokio::process::Command::new("sh");
+            command.args(["-c", "exit 7"]);
+            command
+        };
+        let failure =
+            wait_for_browser_handoff(&mut command, std::env::consts::OS, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+        assert!(matches!(failure, DepsError::OpenLink(status) if status.contains('7')));
     }
 
     #[test]

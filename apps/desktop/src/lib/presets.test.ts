@@ -14,7 +14,7 @@ describe("preset downloads", () => {
       "downloadWindscribeConfig",
     ]);
     expect(downloadUrlFor(links[0]!.spec, "linux")).toBe(
-      "https://openvpn.net/community-downloads/",
+      "https://openvpn.net/community-docs/installing-openvpn/",
     );
     expect(downloadUrlFor(links[1]!.spec, "linux")).toBe(
       "https://windscribe.com/getconfig/openvpn",

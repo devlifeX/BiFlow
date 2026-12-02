@@ -143,3 +143,4 @@ Keep this index current. Add a new ADR for each non-obvious change, or update th
 | [0137](./0137-inactive-host-dns-evidence.md)                   | Record classified host DNS answers while disconnected               | Accepted   |
 | [0138](./0138-maintained-timestamps.md)                        | Use maintained timestamp and URL dependencies                       | Accepted   |
 | [0139](./0139-hiddify-5-5-5.md)                                | Use Hiddify 5.5.5 for managed installation                          | Accepted   |
+| [0140](./0140-hiddify-5-9-15.md)                               | Verify managed Hiddify 5.9.15 packages                              | Accepted   |

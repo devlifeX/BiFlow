@@ -332,6 +332,7 @@ describe("ClientRegistry profile picker", () => {
   });
 
   it("offers OpenVPN download on the Windscribe catalog and missing-binary banner", async () => {
+    useAppStore.setState({ boot: { platform: "linux" } as BootstrapResult });
     vi.mocked(desktop.clientBinaryInstalled).mockResolvedValue(false);
     render(<ClientRegistry />);
 
@@ -347,7 +348,7 @@ describe("ClientRegistry profile picker", () => {
       within(row).getByRole("button", { name: "Download OpenVPN" }),
     );
     expect(desktop.openUrl).toHaveBeenCalledWith(
-      "https://openvpn.net/community-downloads/",
+      "https://openvpn.net/community-docs/installing-openvpn/",
     );
 
     const card = screen.getByTestId("client-card-windscribe");
@@ -362,29 +363,36 @@ describe("ClientRegistry profile picker", () => {
       within(missingBanner).getByRole("button", { name: "Download OpenVPN" }),
     );
     expect(desktop.openUrl).toHaveBeenLastCalledWith(
-      "https://openvpn.net/community-downloads/",
+      "https://openvpn.net/community-docs/installing-openvpn/",
     );
   });
 
-  it("reports a failed macOS OpenVPN download page handoff", async () => {
-    useAppStore.setState({ boot: { platform: "macos" } as BootstrapResult });
-    vi.mocked(desktop.openUrl).mockRejectedValueOnce("browser handoff failed");
-    render(<ClientRegistry />);
+  it.each([
+    ["macos", "https://formulae.brew.sh/formula/openvpn"],
+    ["linux", "https://openvpn.net/community-docs/installing-openvpn/"],
+    ["windows", "https://openvpn.net/community/"],
+  ] as const)(
+    "reports a failed %s OpenVPN download page handoff",
+    async (platform, url) => {
+      useAppStore.setState({ boot: { platform } as BootstrapResult });
+      vi.mocked(desktop.openUrl).mockRejectedValueOnce(
+        "browser handoff failed",
+      );
+      render(<ClientRegistry />);
 
-    await userEvent.click(screen.getByRole("button", { name: "Add client" }));
-    const row = screen.getByTestId("client-catalog-openvpn");
-    await userEvent.click(
-      within(row).getByRole("button", { name: "Download OpenVPN" }),
-    );
+      await userEvent.click(screen.getByRole("button", { name: "Add client" }));
+      const row = screen.getByTestId("client-catalog-openvpn");
+      await userEvent.click(
+        within(row).getByRole("button", { name: "Download OpenVPN" }),
+      );
 
-    expect(desktop.openUrl).toHaveBeenCalledWith(
-      "https://formulae.brew.sh/formula/openvpn",
-    );
-    expect(useAppStore.getState().toast).toMatchObject({
-      text: "Could not open the download page.",
-      tone: "danger",
-    });
-  });
+      expect(desktop.openUrl).toHaveBeenCalledWith(url);
+      expect(useAppStore.getState().toast).toMatchObject({
+        text: "Could not open the download page.",
+        tone: "danger",
+      });
+    },
+  );
 
   it("leaves the path unchanged when the picker is cancelled", async () => {
     const updateClient = vi.fn();

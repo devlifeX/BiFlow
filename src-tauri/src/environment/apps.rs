@@ -3,7 +3,7 @@
 //! the `OpenVPN` binary and `.ovpn` profiles side tunnels ride on, and the
 //! clock (vmess/reality and `OpenVPN` TLS both fail on a skewed clock).
 
-use super::{classify_host, parse_endpoint, EnvironmentReport};
+use super::{classify_host, parse_endpoint, CollectContext, EnvironmentReport};
 use iran_split_config::{AppConfig, ClientConfig, EgressKind};
 use iran_split_core::{HelperStatus, StackPhase, StackSnapshot};
 use jiff::{
@@ -57,6 +57,7 @@ pub struct BinaryInfo {
 pub struct HiddifyInfo {
     pub data_dir_found: bool,
     pub executable: Option<BinaryInfo>,
+    pub misplaced_portable_executable: bool,
     /// `flutter.service-mode`: `proxy`, `system-proxy`, `tun`, ...
     pub service_mode: Option<String>,
     pub region: Option<String>,
@@ -315,7 +316,23 @@ fn modified(path: &Path) -> Option<String> {
 }
 
 /// Reads only whitelisted keys: never profiles, subscriptions, or outbounds.
-pub(super) fn hiddify_info(data_dir: Option<&Path>) -> HiddifyInfo {
+pub(super) fn installed_hiddify(context: &CollectContext) -> HiddifyInfo {
+    let data_dir = context.data_dir.as_deref();
+    let mut info = hiddify_info(context.hiddify_data_dir.as_deref());
+    // Running the GUI with `--version` opens a window, so report its location.
+    let executable = context.hiddify_executable.as_deref();
+    info.executable = Some(BinaryInfo {
+        found: executable.is_some(),
+        location: executable.map_or("missing", |path| path_location(path, data_dir)),
+        version: None,
+    });
+    info.misplaced_portable_executable = cfg!(windows)
+        && executable.is_none()
+        && data_dir.is_some_and(|dir| dir.join("apps/Hiddify/Hiddify/Hiddify.exe").is_file());
+    info
+}
+
+fn hiddify_info(data_dir: Option<&Path>) -> HiddifyInfo {
     let Some(dir) = data_dir else {
         return HiddifyInfo::default();
     };
@@ -746,6 +763,9 @@ fn hiddify_findings(
     let Some(hiddify) = &report.apps.hiddify else {
         return;
     };
+    if hiddify.misplaced_portable_executable {
+        findings.push("hiddify_windows_portable_extracted_one_level_too_deep".into());
+    }
     let configured = config.and_then(|config| {
         config.enabled_clients().into_iter().find_map(|client| {
             match (&client.preset, &client.config) {
@@ -970,6 +990,26 @@ mod tests {
         hiddify_findings(&report, Some(&AppConfig::default()), &mut found);
         assert!(found.contains(&"hiddify_tun_mode_conflicts_with_biflow_tun".to_owned()));
         assert!(found.contains(&"hiddify_port_mismatch:biflow=12334:hiddify=2334".to_owned()));
+    }
+
+    #[test]
+    fn environment_reports_the_misplaced_windows_portable_executable() {
+        let report = EnvironmentReport {
+            apps: AppsInfo {
+                hiddify: Some(HiddifyInfo {
+                    misplaced_portable_executable: true,
+                    ..HiddifyInfo::default()
+                }),
+                ..AppsInfo::default()
+            },
+            ..EnvironmentReport::default()
+        };
+        let mut findings = Vec::new();
+        hiddify_findings(&report, None, &mut findings);
+        assert_eq!(
+            findings,
+            ["hiddify_windows_portable_extracted_one_level_too_deep"]
+        );
     }
 
     #[test]

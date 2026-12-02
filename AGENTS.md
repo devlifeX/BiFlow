@@ -71,6 +71,22 @@ If a required command fails or emits a warning from project code, fix it in the 
 
 ## Lessons
 
+- Hiddify can rename Linux release assets and wrap its Windows portable files
+  in an outer directory. Verify the publisher's asset names and SHA-256 values,
+  assert the real ZIP layout in the installer fixture, and publish the complete
+  directory only after locating the executable. Stage explicit files after
+  frontend verification because TypeScript rewrites its tracked build cache.
+  Join filesystem path components separately in fixtures as well as native
+  installer code so the path source contract passes on every host.
+- Keep Hiddify executable inspection in the environment apps collector. Inline
+  diagnostics for the misplaced ZIP push the shared environment collector over
+  Clippy's line limit. Bind the path from `TempDir::keep` when retaining a
+  failed rollback's backup.
+- A spawned browser opener is not a successful handoff. Check the launcher exit
+  status and pass Windows URLs as data to the system association resolver.
+  Linux `xdg-open` can stay attached to the browser, so leave a still-running
+  process alive after the handoff wait (ADR 0075).
+
 - Parallel PRs can reserve the same ADR number and version. Keep both ADRs,
   renumber the incoming one, and sync the next version from the root
   `version` file after retaining the current main lockfile.
