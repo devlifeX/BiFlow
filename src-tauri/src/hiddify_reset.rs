@@ -45,14 +45,14 @@ pub struct FreshStartReport {
 /// cannot be moved into the backup, or the executable cannot be launched.
 pub async fn fresh_start(app: &AppHandle) -> Result<FreshStartReport, String> {
     let services = services(app)?;
-    let data_dir = resolve_data_dir().ok_or_else(|| {
+    let executable = first_existing(&hiddify_candidates(&services.paths.data))
+        .ok_or_else(|| "Hiddify is not installed".to_owned())?;
+    let data_dir = resolve_data_dir(Some(&executable)).ok_or_else(|| {
         format!(
             "could not find Hiddify's data folder (looked in {})",
             describe(&data_dir_candidates())
         )
     })?;
-    let executable = first_existing(&hiddify_candidates(&services.paths.data))
-        .ok_or_else(|| "Hiddify is not installed".to_owned())?;
     info!(
         event = "hiddify.fresh_start_requested",
         section = "hiddify_reset",
@@ -134,8 +134,19 @@ pub fn data_dir_candidates() -> Vec<PathBuf> {
     candidates
 }
 
+/// The portable Windows build keeps its data beside its own executable. Using
+/// another installation's folder would clear the wrong copy of Hiddify.
 #[must_use]
-pub fn resolve_data_dir() -> Option<PathBuf> {
+pub fn portable_data_dir(executable: &Path) -> Option<PathBuf> {
+    let directory = executable.parent()?.join("hiddify_portable_data");
+    directory.is_dir().then_some(directory)
+}
+
+#[must_use]
+pub fn resolve_data_dir(executable: Option<&Path>) -> Option<PathBuf> {
+    if let Some(portable) = executable.and_then(portable_data_dir) {
+        return Some(portable);
+    }
     data_dir_candidates()
         .into_iter()
         .find(|path| is_hiddify_dir(path))
@@ -212,8 +223,24 @@ fn copy_dir(source: &Path, destination: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A macOS application has to go through Launch Services; its inner program
+/// often never opens the proxy port when started directly.
+fn launch_command(executable: &Path) -> Command {
+    let bundle = executable
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|extension| extension == "app"));
+    match bundle {
+        Some(bundle) if cfg!(target_os = "macos") => {
+            let mut command = Command::new("/usr/bin/open");
+            command.arg(bundle);
+            command
+        }
+        _ => Command::new(executable),
+    }
+}
+
 fn start_hiddify(executable: &Path) -> Result<bool, String> {
-    Command::new(executable)
+    launch_command(executable)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -270,6 +297,10 @@ async fn stop_hiddify(executable: &Path) -> bool {
 
 #[cfg(target_os = "linux")]
 fn linux_pids_for(executable: &Path) -> Vec<u32> {
+    // The managed entry is a link; `/proc/<pid>/exe` names the real file.
+    let executable = executable
+        .canonicalize()
+        .unwrap_or_else(|_| executable.to_path_buf());
     let Ok(listing) = fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -451,6 +482,26 @@ mod tests {
         fs::write(unrelated.path().join("notes.txt"), "hello").expect("write");
         assert!(!is_hiddify_dir(unrelated.path()));
         assert!(!is_hiddify_dir(&unrelated.path().join("missing")));
+    }
+
+    #[test]
+    fn portable_hiddify_uses_the_folder_beside_its_executable() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let executable = directory.path().join("Hiddify.exe");
+        assert_eq!(super::portable_data_dir(&executable), None);
+        let data = directory.path().join("hiddify_portable_data");
+        fs::create_dir(&data).expect("portable data");
+        assert_eq!(super::resolve_data_dir(Some(&executable)), Some(data));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linked_executable_still_matches_its_process() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let link = directory.path().join("hiddify");
+        let current = std::env::current_exe().expect("current executable");
+        std::os::unix::fs::symlink(current, &link).expect("link");
+        assert!(super::linux_pids_for(&link).contains(&std::process::id()));
     }
 
     #[test]

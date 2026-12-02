@@ -1,4 +1,7 @@
+#[cfg(any(windows, test))]
+mod core_control;
 mod openvpn;
+mod trusted_binary;
 
 use iran_split_ipc::{CleanupReport, ProcessStatus, ServiceLogEntry};
 use regex::Regex;
@@ -32,6 +35,8 @@ const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const DESKTOP_ABSENCE_LIMIT: Duration = Duration::from_secs(90);
 const MIHOMO_STAY_ALIVE: Duration = Duration::from_millis(400);
 const MAX_LOG_ENTRIES: usize = 2_000;
+/// Newest runtime generations left on disk besides the running one.
+const GENERATIONS_KEPT: usize = 4;
 const FIXED_GENERATION_FILES: [&str; 8] = [
     "config.yaml",
     "private.txt",
@@ -182,6 +187,7 @@ pub struct Supervisor {
     registered: Mutex<HashMap<Uuid, String>>,
     logs: Arc<Mutex<VecDeque<ServiceLogEntry>>>,
     pub(crate) side_tunnels: Mutex<HashMap<Uuid, openvpn::RunningSideTunnel>>,
+    pub(crate) side_tunnel_slots: Mutex<HashMap<Uuid, u32>>,
     desktop_contact: Mutex<Option<Instant>>,
     commands_in_flight: AtomicUsize,
     network_release_pending: AtomicBool,
@@ -198,6 +204,7 @@ impl Supervisor {
             registered: Mutex::new(HashMap::new()),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES))),
             side_tunnels: Mutex::new(HashMap::new()),
+            side_tunnel_slots: Mutex::new(HashMap::new()),
             desktop_contact: Mutex::new(None),
             commands_in_flight: AtomicUsize::new(0),
             network_release_pending: AtomicBool::new(false),
@@ -304,9 +311,51 @@ impl Supervisor {
             .lock()
             .await
             .insert(generation_id, expected_sha256.into());
+        self.prune_generations(&generations_root, generation_id)
+            .await;
         self.push_log("info", "runtime_generation_registered", BTreeMap::new())
             .await;
         Ok(())
+    }
+
+    /// Every Connect and every live rule change publishes about 1 MB. Keep the
+    /// running generation and the newest few, and drop the rest (ADR 0141).
+    async fn prune_generations(&self, root: &Path, newest: Uuid) {
+        let running = match self.child.lock().await.as_ref() {
+            Some(managed) => Some(managed.generation_id),
+            // A core that outlived a helper restart has no child record here,
+            // so its directory cannot be identified and nothing is removed.
+            None if self.registered.lock().await.len() <= 1 => return,
+            None => None,
+        };
+        let removed = prune_generation_directories(root, &[Some(newest), running]);
+        match removed {
+            Ok(removed) => {
+                let mut registered = self.registered.lock().await;
+                for id in &removed {
+                    registered.remove(id);
+                }
+                if !removed.is_empty() {
+                    tracing::info!(
+                        event = "helper.generations_pruned",
+                        section = "helper_runtime",
+                        initiator = "helper_command",
+                        cause = "generation_registered",
+                        trace_route = "helper_command->register_generation->prune",
+                        removed = removed.len(),
+                        "removed old runtime generations"
+                    );
+                }
+            }
+            Err(cause) => tracing::warn!(
+                event = "helper.generations_prune_failed",
+                section = "helper_runtime",
+                initiator = "helper_command",
+                cause = %cause,
+                trace_route = "helper_command->register_generation->prune",
+                "old runtime generations could not be listed"
+            ),
+        }
     }
 
     /// Starts Mihomo from a previously registered runtime generation.
@@ -343,7 +392,7 @@ impl Supervisor {
             if managed.child.try_wait()?.is_none() && managed.generation_id == generation_id {
                 return Ok(process_status(Some(managed)));
             }
-            stop_managed_child(managed).await?;
+            stop_managed_child(&self.settings, managed).await?;
             *current = None;
         }
 
@@ -493,7 +542,7 @@ impl Supervisor {
     async fn stop_inner(&self) -> Result<ProcessStatus, HelperServiceError> {
         let mut current = self.child.lock().await;
         if let Some(managed) = current.as_mut() {
-            stop_managed_child(managed).await?;
+            stop_managed_child(&self.settings, managed).await?;
         }
         *current = None;
         // Hold the child lock across the orphan kill so a concurrent start
@@ -794,11 +843,14 @@ fn process_status(managed: Option<&ManagedChild>) -> ProcessStatus {
     )
 }
 
-async fn stop_managed_child(managed: &mut ManagedChild) -> Result<(), HelperServiceError> {
+async fn stop_managed_child(
+    settings: &HelperSettings,
+    managed: &mut ManagedChild,
+) -> Result<(), HelperServiceError> {
     if managed.child.try_wait()?.is_some() {
         return Ok(());
     }
-    request_graceful_stop(&managed.child);
+    request_graceful_stop(settings, managed).await;
     match tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, managed.child.wait()).await {
         Ok(Ok(_)) => return Ok(()),
         Ok(Err(error)) => return Err(HelperServiceError::Process(error.to_string())),
@@ -819,8 +871,9 @@ async fn stop_managed_child(managed: &mut ManagedChild) -> Result<(), HelperServ
 }
 
 #[cfg(unix)]
-fn request_graceful_stop(child: &Child) {
-    let Some(pid) = child.id() else {
+#[allow(clippy::unused_async)] // Windows twin awaits the controller; keep one async call site.
+async fn request_graceful_stop(_settings: &HelperSettings, managed: &ManagedChild) {
+    let Some(pid) = managed.child.id() else {
         return;
     };
     let Ok(pid) = i32::try_from(pid) else {
@@ -844,33 +897,45 @@ fn request_graceful_stop(child: &Child) {
     }
 }
 
+/// A windowless process has no graceful stop signal on Windows, so Mihomo is
+/// asked to drop its TUN and is then ended. Waiting for it to exit on its own
+/// would only use up the timeout.
 #[cfg(windows)]
-fn request_graceful_stop(child: &Child) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Some(pid) = child.id() else {
-        return;
-    };
-    let result = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string()])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let cause = match result {
-        Ok(status) if status.success() => return,
-        Ok(_) => "taskkill_failed",
-        Err(_) => "taskkill_spawn_failed",
-    };
-    tracing::warn!(
-        event = "helper.graceful_stop_failed",
-        section = "helper_process",
-        initiator = "helper_process",
-        cause,
-        trace_route = "helper_process->stop->taskkill",
-        "graceful stop failed; the bounded force-stop fallback remains active"
-    );
+async fn request_graceful_stop(settings: &HelperSettings, managed: &mut ManagedChild) {
+    let config = settings
+        .runtime_dir
+        .join("generations")
+        .join(managed.generation_id.to_string())
+        .join("config.yaml");
+    if core_control::disable_tun(&config).await {
+        tracing::info!(
+            event = "helper.tun_disabled_before_stop",
+            section = "helper_process",
+            initiator = "helper_process",
+            cause = "controller_confirmed",
+            trace_route = "helper_process->stop->mihomo_controller",
+            "Mihomo released its tunnel before the process is ended"
+        );
+    } else {
+        tracing::warn!(
+            event = "helper.graceful_stop_failed",
+            section = "helper_process",
+            initiator = "helper_process",
+            cause = "controller_unavailable",
+            trace_route = "helper_process->stop->mihomo_controller",
+            "Mihomo did not confirm the tunnel release; ending the process"
+        );
+    }
+    if let Err(cause) = managed.child.start_kill() {
+        tracing::warn!(
+            event = "helper.process_kill_failed",
+            section = "helper_process",
+            initiator = "helper_process",
+            cause = %cause,
+            trace_route = "helper_process->stop->terminate",
+            "Mihomo could not be ended; the bounded force-stop fallback remains active"
+        );
+    }
 }
 
 /// Drops cached fake-ip answers (`198.18.0.0/16`) so lookups work again after
@@ -1104,6 +1169,45 @@ pub(crate) fn spawn_absence_watch(supervisor: Arc<Supervisor>) {
             supervisor.release_if_desktop_absent().await;
         }
     });
+}
+
+/// Removes every generation except `keep` and the newest few, and returns the
+/// removed ids. Entries that are not a generation are never touched.
+fn prune_generation_directories(root: &Path, keep: &[Option<Uuid>]) -> io::Result<Vec<Uuid>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<Uuid>().ok())
+        else {
+            continue;
+        };
+        found.push((entry.metadata()?.modified()?, id, entry.path()));
+    }
+    found.sort_by(|left, right| right.0.cmp(&left.0));
+    let mut removed = Vec::new();
+    for (_, id, path) in found.into_iter().skip(GENERATIONS_KEPT) {
+        if keep.contains(&Some(id)) {
+            continue;
+        }
+        match fs::remove_dir_all(&path) {
+            Ok(()) => removed.push(id),
+            Err(cause) => tracing::warn!(
+                event = "helper.generation_remove_failed",
+                section = "helper_runtime",
+                initiator = "helper_command",
+                cause = %cause.kind(),
+                trace_route = "helper_command->register_generation->prune",
+                "an old runtime generation could not be removed"
+            ),
+        }
+    }
+    Ok(removed)
 }
 
 fn collect_generation_files(root: &Path) -> Result<Vec<String>, HelperServiceError> {
@@ -1776,7 +1880,18 @@ mod tests {
             started_at: String::new(),
         };
         let started = Instant::now();
-        stop_managed_child(&mut managed)
+        let root = tempfile::tempdir().expect("tempdir");
+        let settings = HelperSettings {
+            authorized_uid: 1000,
+            authorized_gid: 1000,
+            socket_path: root.path().join("helper.sock"),
+            staging_dir: root.path().join("staging"),
+            runtime_dir: root.path().join("runtime"),
+            mihomo_binary: root.path().join("mihomo"),
+            mihomo_sha256: "0".repeat(64),
+            tun_name: "biflow-test".into(),
+        };
+        stop_managed_child(&settings, &mut managed)
             .await
             .expect("process stopped");
         let elapsed = started.elapsed();
@@ -2119,6 +2234,38 @@ tun_name = "clash-iran"
 
         copy_file_unless_same(&source, &destination)
             .expect("identical locked destination should not be overwritten");
+    }
+
+    #[test]
+    fn old_generations_are_removed_but_never_the_kept_ones() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut ids = Vec::new();
+        for age in 0..8_u64 {
+            let id = Uuid::new_v4();
+            let path = root.path().join(id.to_string());
+            fs::create_dir(&path).expect("generation");
+            fs::write(path.join("config.yaml"), b"x").expect("config");
+            let directory = fs::File::open(&path);
+            if let Ok(directory) = directory {
+                let when = std::time::SystemTime::now() - Duration::from_secs(age * 60);
+                // Opening a directory for this is Unix-only; elsewhere the
+                // creation order below is what the count assertion relies on.
+                drop(directory.set_modified(when));
+            }
+            ids.push(id);
+        }
+        fs::create_dir(root.path().join("not-a-generation")).expect("other");
+        let running = ids[7];
+        let removed =
+            prune_generation_directories(root.path(), &[Some(ids[0]), Some(running), None])
+                .expect("prune");
+        assert!(!removed.contains(&ids[0]) && !removed.contains(&running));
+        assert!(root.path().join(running.to_string()).is_dir());
+        assert!(root.path().join("not-a-generation").is_dir());
+        assert!((2..=3).contains(&removed.len()), "{}", removed.len());
+        for id in removed {
+            assert!(!root.path().join(id.to_string()).exists());
+        }
     }
 
     #[test]

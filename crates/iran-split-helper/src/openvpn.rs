@@ -4,12 +4,12 @@
 //! helper-installed scoped routes only, reject `0.0.0.0/0`, Linux fwmark
 //! policy table, Windows `interface-name` bind (no policy table).
 
-use super::{redact, HelperServiceError, Supervisor};
+use super::{redact, trusted_binary::trusted_openvpn, HelperServiceError, Supervisor};
 use ipnet::IpNet;
-use iran_split_clients::{audit_openvpn_profile, openvpn_arguments, sanitize_openvpn_profile};
+use iran_split_clients::{load_openvpn_profile, openvpn_arguments, CheckedProfile};
 use iran_split_ipc::SideTunnelStatus;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     net::IpAddr,
     path::{Path, PathBuf},
     process::Stdio,
@@ -21,8 +21,44 @@ use uuid::Uuid;
 
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const OPENVPN_STOP_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_MARK: u32 = 0x1780;
-const DEFAULT_TABLE: u32 = 178;
+/// First fwmark and routing table. Each running tunnel takes its own pair, so
+/// a second tunnel cannot move the first one's marked traffic (ADR 0141).
+const FIRST_MARK: u32 = 0x1780;
+#[cfg(any(unix, test))]
+const FIRST_TABLE: u32 = 178;
+#[cfg(any(unix, test))]
+const FIRST_RULE_PRIORITY: u32 = 17_800;
+const MAX_SIDE_TUNNELS: u32 = 16;
+
+/// Policy-routing identity of one side tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RouteSlot(u32);
+
+impl RouteSlot {
+    const fn mark(self) -> u32 {
+        FIRST_MARK + self.0
+    }
+
+    #[cfg(any(unix, test))]
+    const fn table(self) -> u32 {
+        FIRST_TABLE + self.0
+    }
+
+    #[cfg(any(unix, test))]
+    const fn priority(self) -> u32 {
+        FIRST_RULE_PRIORITY + self.0
+    }
+}
+
+/// Lowest slot no other tunnel holds. A restarting client keeps its own.
+fn claim_slot(slots: &mut HashMap<Uuid, u32>, client_id: Uuid) -> Option<RouteSlot> {
+    if let Some(slot) = slots.get(&client_id) {
+        return Some(RouteSlot(*slot));
+    }
+    let free = (0..MAX_SIDE_TUNNELS).find(|slot| !slots.values().any(|taken| taken == slot))?;
+    slots.insert(client_id, free);
+    Some(RouteSlot(free))
+}
 
 /// One `StartSideTunnel` request, grouped so the privileged entry point keeps
 /// a single argument instead of a long positional list.
@@ -42,8 +78,7 @@ pub struct SideTunnelRequest<'a> {
 pub(crate) struct RunningSideTunnel {
     child: Child,
     device: String,
-    routing_mark: u32,
-    routing_table: u32,
+    slot: RouteSlot,
     routes: Vec<IpNet>,
     policy_installed: bool,
     /// `OpenVPN` `route-gateway`. Required for a TAP adapter; an on-link
@@ -86,10 +121,10 @@ impl Supervisor {
                 "unsupported side-tunnel driver".into(),
             ));
         }
-        let facts = audit_openvpn_profile(profile)
+        let (facts, checked) = load_openvpn_profile(profile)
             .map_err(|error| HelperServiceError::SideTunnel(error.to_string()))?;
-        self.stop_side_tunnel(client_id).await?;
         let binary = resolve_binary(executable)?;
+        self.stop_side_tunnel(client_id).await?;
         let device = format!("tun-{}", &client_id.to_string()[..8]);
         // Never spawn with an address the engine could not vouch for: a
         // poisoned or fake-ip answer must not become a --remote.
@@ -102,7 +137,7 @@ impl Supervisor {
         }
         let auth = auth_file.map(PathBuf::from);
         let sanitized_profile =
-            sanitized_profile_copy(&self.settings.runtime_dir, client_id, profile)?;
+            sanitized_profile_copy(&self.settings.runtime_dir, client_id, profile, &checked)?;
         let profile = sanitized_profile.as_path();
         let (mut child, opened) = self
             .launch_openvpn(OpenVpnLaunch {
@@ -127,17 +162,26 @@ impl Supervisor {
             ));
         }
         install_scoped_routes(&device, &routes).await?;
-        revert_policy_routing(DEFAULT_MARK, DEFAULT_TABLE).await;
-        let policy_installed =
-            install_policy_routing(&device, DEFAULT_MARK, DEFAULT_TABLE, gateway.as_deref())
-                .await?;
+        let slot =
+            claim_slot(&mut *self.side_tunnel_slots.lock().await, client_id).ok_or_else(|| {
+                HelperServiceError::SideTunnel("too many side tunnels are running".into())
+            })?;
+        revert_policy_routing(slot).await;
+        let policy_installed = match install_policy_routing(&device, slot, gateway.as_deref()).await
+        {
+            Ok(installed) => installed,
+            Err(cause) => {
+                revert_policy_routing(slot).await;
+                self.side_tunnel_slots.lock().await.remove(&client_id);
+                return Err(cause);
+            }
+        };
         self.side_tunnels.lock().await.insert(
             client_id,
             RunningSideTunnel {
                 child,
                 device: device.clone(),
-                routing_mark: DEFAULT_MARK,
-                routing_table: DEFAULT_TABLE,
+                slot,
                 routes,
                 policy_installed,
                 sanitized_profile,
@@ -158,7 +202,7 @@ impl Supervisor {
             driver: "openvpn".into(),
             running: true,
             device: Some(device),
-            routing_mark: Some(DEFAULT_MARK),
+            routing_mark: Some(slot.mark()),
         })
     }
 
@@ -182,7 +226,7 @@ impl Supervisor {
             .and_then(|tunnel| tunnel.gateway.clone());
         #[cfg(windows)]
         {
-            install_policy_routing(device, DEFAULT_MARK, DEFAULT_TABLE, gateway.as_deref()).await?;
+            install_policy_routing(device, RouteSlot(0), gateway.as_deref()).await?;
         }
         #[cfg(not(windows))]
         {
@@ -203,10 +247,7 @@ impl Supervisor {
     ) -> Result<SideTunnelStatus, HelperServiceError> {
         let running = self.side_tunnels.lock().await.remove(&client_id);
         if let Some(mut running) = running {
-            revert_scoped_routes(&running.device, &running.routes).await;
-            if running.policy_installed {
-                revert_policy_routing(running.routing_mark, running.routing_table).await;
-            }
+            self.release_side_tunnel(client_id, &running).await;
             terminate(&mut running.child).await?;
             self.push_log(
                 "info",
@@ -222,6 +263,62 @@ impl Supervisor {
             device: None,
             routing_mark: None,
         })
+    }
+
+    async fn release_side_tunnel(&self, client_id: Uuid, running: &RunningSideTunnel) {
+        revert_scoped_routes(&running.device, &running.routes).await;
+        if running.policy_installed {
+            revert_policy_routing(running.slot).await;
+        }
+        self.side_tunnel_slots.lock().await.remove(&client_id);
+    }
+
+    /// Reports every side tunnel this helper started. One whose `OpenVPN`
+    /// process has exited is released here and reported as not running, so
+    /// the desktop stops showing a dead tunnel as connected (ADR 0141).
+    pub async fn side_tunnel_statuses(&self) -> Vec<SideTunnelStatus> {
+        let mut exited = Vec::new();
+        let mut statuses = Vec::new();
+        {
+            let mut tunnels = self.side_tunnels.lock().await;
+            let mut dead = Vec::new();
+            for (id, tunnel) in tunnels.iter_mut() {
+                let running = matches!(tunnel.child.try_wait(), Ok(None));
+                if !running {
+                    dead.push(*id);
+                }
+                statuses.push(SideTunnelStatus {
+                    client_id: Some(*id),
+                    driver: "openvpn".into(),
+                    running,
+                    device: running.then(|| tunnel.device.clone()),
+                    routing_mark: running.then(|| tunnel.slot.mark()),
+                });
+            }
+            for id in dead {
+                if let Some(tunnel) = tunnels.remove(&id) {
+                    exited.push((id, tunnel));
+                }
+            }
+        }
+        for (id, tunnel) in exited {
+            self.release_side_tunnel(id, &tunnel).await;
+            tracing::warn!(
+                event = "side_tunnel.process_exited",
+                section = "side_tunnel",
+                initiator = "helper_process",
+                cause = "openvpn_process_exited",
+                trace_route = "helper_command->side_tunnel_statuses->release",
+                "a side tunnel stopped on its own; its routes were released"
+            );
+            self.push_log(
+                "warn",
+                "side_tunnel_exited",
+                BTreeMap::from([("driver".into(), "openvpn".into())]),
+            )
+            .await;
+        }
+        statuses
     }
 
     pub async fn stop_all_side_tunnels(&self) {
@@ -330,17 +427,36 @@ fn sanitized_profile_copy(
     runtime_dir: &Path,
     client_id: Uuid,
     profile: &Path,
+    checked: &CheckedProfile,
 ) -> Result<PathBuf, HelperServiceError> {
-    let text = std::fs::read_to_string(profile)
-        .map_err(|_| HelperServiceError::SideTunnel("profile is unreadable".into()))?;
+    let base = profile.parent().unwrap_or_else(|| Path::new("/"));
     std::fs::create_dir_all(runtime_dir).map_err(|error| {
         HelperServiceError::SideTunnel(format!("could not stage a sanitized profile: {error}"))
     })?;
     let copy = runtime_dir.join(format!("openvpn-{client_id}.ovpn"));
-    std::fs::write(&copy, sanitize_openvpn_profile(&text, cfg!(windows))).map_err(|error| {
+    write_private(&copy, &checked.render(base, cfg!(windows))).map_err(|error| {
         HelperServiceError::SideTunnel(format!("could not write the sanitized profile: {error}"))
     })?;
     Ok(copy)
+}
+
+/// The copy can hold the profile's private key, so it is never created with
+/// the process umask and never follows an existing link.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {}
+        Err(cause) => return Err(cause),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 struct OpenedAdapter {
@@ -513,17 +629,7 @@ async fn wait_for_device(
 
 fn resolve_binary(configured: Option<&Path>) -> Result<PathBuf, HelperServiceError> {
     if let Some(path) = configured {
-        // Same policy as the Mihomo binary: a configured executable must be a
-        // regular, non-symlink file before the helper will spawn it as root.
-        let metadata = std::fs::symlink_metadata(path).map_err(|_| {
-            HelperServiceError::SideTunnel("the openvpn executable is unreadable".into())
-        })?;
-        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-            return Err(HelperServiceError::SideTunnel(
-                "the openvpn executable must be a regular, non-symlink file".into(),
-            ));
-        }
-        return Ok(path.to_path_buf());
+        return trusted_openvpn(path);
     }
     candidate_binaries()
         .into_iter()
@@ -625,19 +731,19 @@ async fn install_scoped_routes(device: &str, routes: &[IpNet]) -> Result<(), Hel
 #[cfg(unix)]
 async fn install_policy_routing(
     device: &str,
-    mark: u32,
-    table: u32,
+    slot: RouteSlot,
     _gateway: Option<&str>,
 ) -> Result<bool, HelperServiceError> {
-    let table = table.to_string();
-    let mark = format!("{mark:#x}");
+    let table = slot.table().to_string();
+    let mark = format!("{:#x}", slot.mark());
+    let priority = slot.priority().to_string();
     let installed = ip_command(&[
         "route", "replace", "default", "dev", device, "table", &table,
     ])
     .await
     .is_some()
         && ip_command(&[
-            "rule", "add", "fwmark", &mark, "lookup", &table, "priority", "17800",
+            "rule", "add", "fwmark", &mark, "lookup", &table, "priority", &priority,
         ])
         .await
         .is_some();
@@ -652,8 +758,7 @@ async fn install_policy_routing(
 #[cfg(windows)]
 async fn install_policy_routing(
     device: &str,
-    _mark: u32,
-    _table: u32,
+    _slot: RouteSlot,
     gateway: Option<&str>,
 ) -> Result<bool, HelperServiceError> {
     // A high metric keeps this off the system default route. Sockets that
@@ -731,16 +836,16 @@ async fn revert_scoped_routes(device: &str, routes: &[IpNet]) {
 }
 
 #[cfg(unix)]
-async fn revert_policy_routing(mark: u32, table: u32) {
-    let table = table.to_string();
-    let mark = format!("{mark:#x}");
+async fn revert_policy_routing(slot: RouteSlot) {
+    let table = slot.table().to_string();
+    let mark = format!("{:#x}", slot.mark());
     drop(ip_command(&["rule", "del", "fwmark", &mark, "lookup", &table]).await);
     drop(ip_command(&["route", "flush", "table", &table]).await);
 }
 
 #[cfg(windows)]
 #[allow(clippy::unused_async)]
-async fn revert_policy_routing(_mark: u32, _table: u32) {
+async fn revert_policy_routing(_slot: RouteSlot) {
     // The interface name is not available here. The route is active-only
     // (`store=active`) and disappears when the adapter closes.
 }
@@ -1067,11 +1172,90 @@ mod tests {
     }
 
     #[test]
-    fn resolve_binary_accepts_configured_regular_file() {
+    fn resolve_binary_refuses_a_file_its_owner_can_replace() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let binary = write_regular_file(directory.path(), "openvpn", "not really a binary");
-        let resolved = resolve_binary(Some(&binary)).expect("regular file accepted");
-        assert_eq!(resolved, binary);
+        let name = if cfg!(windows) {
+            "openvpn.exe"
+        } else {
+            "openvpn"
+        };
+        let binary = write_regular_file(directory.path(), name, "not really a binary");
+        let error = resolve_binary(Some(&binary)).expect_err("user-writable file refused");
+        assert!(error.to_string().contains("only an administrator"));
+    }
+
+    #[test]
+    fn every_running_tunnel_has_its_own_mark_and_table() {
+        let mut slots = HashMap::new();
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let one = claim_slot(&mut slots, first).expect("first");
+        let two = claim_slot(&mut slots, second).expect("second");
+        assert_ne!(one.mark(), two.mark());
+        assert_ne!(one.table(), two.table());
+        assert_ne!(one.priority(), two.priority());
+        assert_eq!(claim_slot(&mut slots, first), Some(one));
+        slots.remove(&first);
+        assert_eq!(claim_slot(&mut slots, Uuid::new_v4()), Some(one));
+        for _ in 0..MAX_SIDE_TUNNELS {
+            claim_slot(&mut slots, Uuid::new_v4());
+        }
+        assert_eq!(claim_slot(&mut slots, Uuid::new_v4()), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exited_openvpn_is_reported_as_stopped_once() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let supervisor = Supervisor::new(HelperSettings {
+            authorized_uid: 1_000,
+            authorized_gid: 1_000,
+            socket_path: directory.path().join("helper.sock"),
+            staging_dir: directory.path().join("staging"),
+            runtime_dir: directory.path().join("runtime"),
+            mihomo_binary: directory.path().join("mihomo"),
+            mihomo_sha256: "0".repeat(64),
+            tun_name: "biflow-tun".into(),
+        });
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("fixture process");
+        child.wait().await.expect("fixture exit");
+        let client_id = Uuid::new_v4();
+        let slot =
+            claim_slot(&mut *supervisor.side_tunnel_slots.lock().await, client_id).expect("slot");
+        supervisor.side_tunnels.lock().await.insert(
+            client_id,
+            RunningSideTunnel {
+                child,
+                device: "biflow-absent".into(),
+                slot,
+                routes: Vec::new(),
+                policy_installed: false,
+                gateway: None,
+                sanitized_profile: directory.path().join("copy.ovpn"),
+            },
+        );
+        let statuses = supervisor.side_tunnel_statuses().await;
+        assert_eq!(statuses.len(), 1);
+        assert!(!statuses[0].running);
+        assert_eq!(statuses[0].client_id, Some(client_id));
+        assert!(supervisor.side_tunnel_statuses().await.is_empty());
+        assert!(supervisor.side_tunnel_slots.lock().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_profile_copy_is_private_and_replaces_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let victim = write_regular_file(directory.path(), "victim", "keep");
+        let copy = directory.path().join("copy.ovpn");
+        std::os::unix::fs::symlink(&victim, &copy).expect("symlink");
+        write_private(&copy, "client\n").expect("write");
+        assert_eq!(fs::read_to_string(&victim).expect("victim"), "keep");
+        let mode = fs::metadata(&copy).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

@@ -3,6 +3,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fmt::Display,
     fs::{self, File, OpenOptions},
     future::Future,
@@ -13,9 +14,9 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
-use tracing::{error, info, info_span, Instrument, Subscriber};
+use tracing::{error, info, info_span, warn, Instrument, Subscriber};
 use tracing_subscriber::{fmt::MakeWriter, EnvFilter};
 use uuid::Uuid;
 
@@ -492,6 +493,107 @@ where
     .await
 }
 
+/// How long a poll that keeps failing stays quiet before it is logged again.
+const POLL_FAILURE_REPEAT: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, Copy)]
+struct FailingPoll {
+    failures: u64,
+    logged_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollEvent {
+    Quiet,
+    Failed { failures: u64 },
+    Recovered { failures: u64 },
+}
+
+fn poll_event(state: &mut Option<FailingPoll>, failed: bool, now: Instant) -> PollEvent {
+    match (state.as_mut(), failed) {
+        (None, false) => PollEvent::Quiet,
+        (None, true) => {
+            *state = Some(FailingPoll {
+                failures: 1,
+                logged_at: now,
+            });
+            PollEvent::Failed { failures: 1 }
+        }
+        (Some(poll), true) => {
+            poll.failures += 1;
+            if now.saturating_duration_since(poll.logged_at) < POLL_FAILURE_REPEAT {
+                return PollEvent::Quiet;
+            }
+            poll.logged_at = now;
+            PollEvent::Failed {
+                failures: poll.failures,
+            }
+        }
+        (Some(poll), false) => {
+            let failures = poll.failures;
+            *state = None;
+            PollEvent::Recovered { failures }
+        }
+    }
+}
+
+/// Records a poll the interface or a background loop repeats every second or
+/// two. Only a change is written: the first failure, a reminder while it lasts,
+/// and the recovery. Logging each success grew `debug.log` by hundreds of
+/// megabytes a day (ADR 0143).
+pub fn record_poll(section: &'static str, action: &'static str, failure: Option<&str>) {
+    static POLLS: Mutex<BTreeMap<&'static str, FailingPoll>> = Mutex::new(BTreeMap::new());
+    let Ok(mut polls) = POLLS.lock() else {
+        return;
+    };
+    let mut state = polls.remove(action);
+    let event = poll_event(&mut state, failure.is_some(), Instant::now());
+    if let Some(state) = state {
+        polls.insert(action, state);
+    }
+    drop(polls);
+    let trace_route = format!("poll->{section}->{action}");
+    match event {
+        PollEvent::Quiet => {}
+        PollEvent::Failed { failures } => warn!(
+            event = "poll.failed",
+            section,
+            initiator = "periodic_poll",
+            cause = failure.unwrap_or("unspecified"),
+            trace_route,
+            action,
+            failures,
+            "a periodic check is failing; repeats stay quiet for a while"
+        ),
+        PollEvent::Recovered { failures } => info!(
+            event = "poll.recovered",
+            section,
+            initiator = "periodic_poll",
+            cause = "check_succeeded",
+            trace_route,
+            action,
+            failures,
+            "a periodic check works again"
+        ),
+    }
+}
+
+/// Runs a command the interface polls. See [`record_poll`].
+pub async fn trace_poll<T, E, F>(
+    section: &'static str,
+    action: &'static str,
+    future: F,
+) -> Result<T, E>
+where
+    E: Display,
+    F: Future<Output = Result<T, E>>,
+{
+    let result = future.await;
+    let failure = result.as_ref().err().map(ToString::to_string);
+    record_poll(section, action, failure.as_deref());
+    result
+}
+
 pub fn trace_sync<T, E>(
     section: &'static str,
     initiator: &'static str,
@@ -744,6 +846,29 @@ mod tests {
         assert_eq!(event["cause"], "none");
         let timestamp = event["timestamp"].as_str().expect("timestamp string");
         assert!(timestamp.parse::<Timestamp>().is_ok());
+    }
+
+    #[test]
+    fn a_poll_is_logged_only_when_its_outcome_changes() {
+        let start = Instant::now();
+        let mut state = None;
+        assert_eq!(poll_event(&mut state, false, start), PollEvent::Quiet);
+        assert_eq!(
+            poll_event(&mut state, true, start),
+            PollEvent::Failed { failures: 1 }
+        );
+        for _ in 0..50 {
+            assert_eq!(poll_event(&mut state, true, start), PollEvent::Quiet);
+        }
+        assert_eq!(
+            poll_event(&mut state, true, start + POLL_FAILURE_REPEAT),
+            PollEvent::Failed { failures: 52 }
+        );
+        assert_eq!(
+            poll_event(&mut state, false, start),
+            PollEvent::Recovered { failures: 52 }
+        );
+        assert_eq!(poll_event(&mut state, false, start), PollEvent::Quiet);
     }
 
     #[test]

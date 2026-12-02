@@ -182,6 +182,7 @@ impl PlatformBackend for DemoBackend {
             available: true,
             authorized: true,
             version: Some("demo".into()),
+            tun_name: None,
         })
     }
     async fn ensure_hiddify(&self, _cancel: CancellationToken) -> Result<(), CoreError> {

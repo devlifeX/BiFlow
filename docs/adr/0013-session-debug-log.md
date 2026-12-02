@@ -40,6 +40,8 @@ subscription links, or other credentials.
   and result at its side of the IPC boundary.
 - Include an immediately flushed copy of `debug.log` in every support bundle.
 
+- Periodic polls are logged only when their outcome changes (ADR 0143).
+
 ## Consequences
 
 The desktop has one persistent causal trail that a user can locate and send for

@@ -317,6 +317,8 @@ export interface BootstrapResult {
   cloud_rules: CloudRulesStatus;
   dependencies: DependencyStatus[];
   network_status: NetworkStatus;
+  /** Set when startup replaced settings it could not read. */
+  settings_recovered?: "last_saved" | "defaults" | null;
 }
 
 export type InternetState = "checking" | "online" | "offline";

@@ -1361,8 +1361,17 @@ struct ConnectionsSnapshot {
     upload_total: u64,
     #[serde(rename = "downloadTotal", default)]
     download_total: u64,
-    #[serde(default)]
+    /// Mihomo sends `null`, not an empty list, while nothing is connected.
+    #[serde(default, deserialize_with = "null_as_empty")]
     connections: Vec<ConnectionEntry>,
+}
+
+fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<Vec<T>>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2413,6 +2422,15 @@ mod tests {
             .map(|entry| if entry.id == "a" { "a" } else { "other" })
             .collect();
         assert_eq!(overhead, vec!["a"]);
+    }
+
+    #[test]
+    fn an_idle_core_sends_null_instead_of_a_list() {
+        let parsed: ConnectionsSnapshot = serde_json::from_str(
+            r#"{"downloadTotal":0,"uploadTotal":0,"connections":null,"memory":0}"#,
+        )
+        .expect("idle snapshot");
+        assert!(parsed.connections.is_empty());
     }
 
     #[test]

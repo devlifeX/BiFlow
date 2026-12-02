@@ -127,6 +127,8 @@ pub enum HelperCommand {
     StopSideTunnel {
         client_id: Uuid,
     },
+    /// Reports which side tunnels still have a live process.
+    ListSideTunnels,
     /// Adds the high-metric default route on an adapter Mihomo binds with
     /// `interface-name`. A TAP adapter must use the `OpenVPN` gateway; an
     /// existing on-link route is not success.
@@ -192,6 +194,13 @@ impl HelperCommand {
         }
     }
 
+    /// Asked on every health tick. A successful answer changes nothing, so it
+    /// is not worth a permanent log line; a failure still is.
+    #[must_use]
+    pub const fn is_status_poll(&self) -> bool {
+        matches!(self, Self::GetServiceStatus | Self::ListSideTunnels)
+    }
+
     #[must_use]
     pub const fn audit_name(&self) -> &'static str {
         match self {
@@ -208,6 +217,7 @@ impl HelperCommand {
             Self::PrepareForUpdate => "prepare_for_update",
             Self::StartSideTunnel { .. } => "start_side_tunnel",
             Self::StopSideTunnel { .. } => "stop_side_tunnel",
+            Self::ListSideTunnels => "list_side_tunnels",
             Self::EnsureInterfaceRoute { .. } => "ensure_interface_route",
         }
     }
@@ -239,6 +249,7 @@ pub enum HelperReply {
     Logs(Vec<ServiceLogEntry>),
     ReadyForUpdate,
     SideTunnel(SideTunnelStatus),
+    SideTunnels(Vec<SideTunnelStatus>),
     Ack,
     Error(HelperError),
 }
@@ -265,6 +276,10 @@ pub struct ServiceStatus {
     pub protocol_version: u16,
     pub authorized: bool,
     pub active_generation: Option<Uuid>,
+    /// TUN name in the helper's own configuration. `None` from a helper that
+    /// predates the field.
+    #[serde(default)]
+    pub tun_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

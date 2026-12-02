@@ -11,7 +11,7 @@ use std::{
 use thiserror::Error;
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 mod proxy_match;
@@ -331,6 +331,8 @@ pub struct HelperStatus {
     pub available: bool,
     pub authorized: bool,
     pub version: Option<String>,
+    /// TUN name the helper was installed with, when it reports one.
+    pub tun_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -750,6 +752,9 @@ pub struct Engine<B: PlatformBackend> {
     side_tunnel_connect_timeout: Mutex<Option<u64>>,
     shutting_down: AtomicBool,
     maintenance: Mutex<()>,
+    /// One live apply at a time. Two at once overwrite each other's prepared
+    /// generation, and the loser reverts the user's change.
+    live_apply: Mutex<()>,
 }
 
 /// Health ticks run every ~10s; three consecutive egress failures (~30s)
@@ -796,6 +801,7 @@ impl<B: PlatformBackend> Engine<B> {
             side_tunnel_connect_timeout: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
             maintenance: Mutex::new(()),
+            live_apply: Mutex::new(()),
         });
         runtime.spawn(Self::worker(Arc::clone(&engine), receiver));
         engine
@@ -831,7 +837,7 @@ impl<B: PlatformBackend> Engine<B> {
     }
 
     pub async fn refresh_health(&self) {
-        info!(
+        debug!(
             event = "health.refresh_started",
             section = "runtime_health",
             initiator = "engine",
@@ -869,7 +875,7 @@ impl<B: PlatformBackend> Engine<B> {
                 ),
             }
         }
-        info!(
+        debug!(
             event = "health.refresh_completed",
             section = "runtime_health",
             initiator = "engine",
@@ -912,9 +918,9 @@ impl<B: PlatformBackend> Engine<B> {
                     event = "client.recovered",
                     section = "clients",
                     initiator = "engine",
-                    cause = "egress_probe_succeeded",
+                    cause = "client_egress_changed",
                     trace_route = "engine->platform_backend->recover_clients",
-                    "an optional client egress came back; refreshing live routing"
+                    "the live client egresses changed; refreshing live routing"
                 );
                 self.route_refresh_pending.store(true, Ordering::SeqCst);
             }
@@ -1311,6 +1317,9 @@ impl<B: PlatformBackend> Engine<B> {
         &self,
         rebind_host: Option<String>,
     ) -> Result<(), CoreError> {
+        let _live_apply = self.live_apply.lock().await;
+        // Checked after the wait: the stack can stop meanwhile, and a reload
+        // of a stopped stack would start it again.
         if !matches!(
             self.snapshot().phase,
             StackPhase::Running | StackPhase::Degraded
@@ -1620,7 +1629,60 @@ impl<B: PlatformBackend> Engine<B> {
                 kind = ?item.kind,
                 "operation exceeded its time budget"
             );
-            Err(CoreError::OperationTimeout)
+            self.clean_up_after_timeout(item).await
+        }
+    }
+
+    /// The timed-out work was dropped wherever it happened to be, so nothing
+    /// rolled it back. A half-started tunnel left behind captures all traffic
+    /// with no working way out (ADR 0141).
+    async fn clean_up_after_timeout(&self, item: &WorkItem) -> Result<(), CoreError> {
+        let rollback = async {
+            match item.kind {
+                OperationKind::Start => self.rollback(item.id).await,
+                OperationKind::Resume => {
+                    self.rollback_pause(item.id).await?;
+                    self.set_paused(self.backend.runtime_health().await);
+                    Ok(())
+                }
+                OperationKind::Reconcile
+                | OperationKind::Stop
+                | OperationKind::Pause
+                | OperationKind::ApplyRules => Ok(()),
+            }
+        };
+        let cleaned = tokio::time::timeout(self.timeouts.stop, rollback)
+            .await
+            .unwrap_or(Err(CoreError::OperationTimeout));
+        match cleaned {
+            Ok(()) => {
+                info!(
+                    event = "operation.timeout_cleaned",
+                    section = "engine",
+                    initiator = "operation_worker",
+                    cause = "timeout",
+                    trace_id = %item.id,
+                    trace_route = "operation_queue->worker->timeout->rollback",
+                    kind = ?item.kind,
+                    "released owned networking after the timeout"
+                );
+                Err(CoreError::OperationTimeout)
+            }
+            Err(cause) => {
+                error!(
+                    event = "operation.timeout_cleanup_failed",
+                    section = "engine",
+                    initiator = "operation_worker",
+                    cause = %cause,
+                    trace_id = %item.id,
+                    trace_route = "operation_queue->worker->timeout->rollback",
+                    kind = ?item.kind,
+                    "owned networking could not be released after the timeout"
+                );
+                Err(CoreError::TunCleanupFailed(format!(
+                    "operation timed out; rollback failed ({cause})"
+                )))
+            }
         }
     }
 
@@ -1930,8 +1992,10 @@ impl<B: PlatformBackend> Engine<B> {
             snapshot.tun = ComponentStatus::new(ComponentPhase::Starting, None);
             snapshot.dns = ComponentStatus::new(ComponentPhase::Starting, None);
         });
-        self.backend.start_core(&generation).await?;
+        // A failed or timed-out reply does not prove the helper did nothing,
+        // so a start attempt is rolled back like a started core.
         *core_started = true;
+        self.backend.start_core(&generation).await?;
         self.publish_connect_core_health().await;
         check_cancelled(cancel)?;
 
@@ -2566,6 +2630,11 @@ mod tests {
         dns_restore_fails: AtomicBool,
         kill_proxy_after_handoff: AtomicBool,
         proxy_client_alive: AtomicBool,
+        hang_readiness: AtomicBool,
+        fail_start_reply: AtomicBool,
+        slow_reload: AtomicBool,
+        reloading: AtomicUsize,
+        overlapping_reloads: AtomicUsize,
     }
 
     #[async_trait]
@@ -2643,6 +2712,7 @@ mod tests {
                 available: true,
                 authorized: true,
                 version: Some("test".into()),
+                tun_name: None,
             })
         }
 
@@ -2705,6 +2775,9 @@ mod tests {
         async fn start_core(&self, _generation: &RuntimeGeneration) -> Result<(), CoreError> {
             self.starts.fetch_add(1, Ordering::SeqCst);
             self.process.store(true, Ordering::SeqCst);
+            if self.fail_start_reply.load(Ordering::SeqCst) {
+                return Err(CoreError::Platform("helper request timed out".into()));
+            }
             Ok(())
         }
 
@@ -2714,6 +2787,13 @@ mod tests {
             _rebind_host: Option<String>,
         ) -> Result<(), CoreError> {
             self.reloads.fetch_add(1, Ordering::SeqCst);
+            if self.reloading.fetch_add(1, Ordering::SeqCst) > 0 {
+                self.overlapping_reloads.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.slow_reload.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            self.reloading.fetch_sub(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -2796,6 +2876,9 @@ mod tests {
             &self,
             cancel: CancellationToken,
         ) -> Result<ReadinessReport, CoreError> {
+            if self.hang_readiness.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
             tokio::select! {
                 () = cancel.cancelled() => return Err(CoreError::Cancelled),
                 () = tokio::time::sleep(Duration::from_millis(300)) => {}
@@ -3424,6 +3507,76 @@ mod tests {
             .expect("running");
         assert_eq!(engine.snapshot().busy, None);
         assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+    }
+
+    async fn wait_until_idle_error(engine: &Engine<FakeBackend>) -> AppError {
+        let mut receiver = engine.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snapshot = receiver.borrow().clone();
+                if snapshot.busy.is_none() {
+                    if let Some(error) = snapshot.last_error {
+                        return error;
+                    }
+                }
+                receiver.changed().await.expect("snapshot update");
+            }
+        })
+        .await
+        .expect("operation finished with an error")
+    }
+
+    #[tokio::test]
+    async fn a_connect_that_times_out_does_not_leave_the_tunnel_up() {
+        let backend = Arc::new(FakeBackend::default());
+        backend.hang_readiness.store(true, Ordering::SeqCst);
+        let engine = Engine::new_with_timeouts(
+            Arc::clone(&backend),
+            &tokio::runtime::Handle::current(),
+            Duration::from_millis(150),
+            Duration::from_secs(1),
+        );
+        engine.start_stack(None).await.expect("start accepted");
+        let error = wait_until_idle_error(&engine).await;
+        assert_eq!(error.code, ErrorCode::OperationTimeout);
+        assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+        assert!(!backend.process.load(Ordering::SeqCst));
+        assert!(!backend.tun.load(Ordering::SeqCst));
+        assert!(backend.cleanups.load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn a_lost_start_reply_is_rolled_back() {
+        let backend = Arc::new(FakeBackend::default());
+        backend.fail_start_reply.store(true, Ordering::SeqCst);
+        let engine = Engine::new(Arc::clone(&backend), &tokio::runtime::Handle::current());
+        engine.start_stack(None).await.expect("start accepted");
+        wait_until_idle_error(&engine).await;
+        assert!(!backend.process.load(Ordering::SeqCst));
+        assert!(backend.cleanups.load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn live_rule_changes_are_applied_one_at_a_time() {
+        let backend = Arc::new(FakeBackend::default());
+        let engine = Engine::new(Arc::clone(&backend), &tokio::runtime::Handle::current());
+        engine.start_stack(None).await.expect("start accepted");
+        engine
+            .wait_for_phase(StackPhase::Running, Duration::from_secs(3))
+            .await
+            .expect("running");
+        backend.slow_reload.store(true, Ordering::SeqCst);
+        let (first, second, third) = tokio::join!(
+            engine.apply_user_rules(),
+            engine.apply_user_rules(),
+            engine.apply_user_rules()
+        );
+        first.expect("first apply");
+        second.expect("second apply");
+        third.expect("third apply");
+        assert_eq!(backend.reloads.load(Ordering::SeqCst), 3);
+        assert_eq!(backend.overlapping_reloads.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.snapshot().busy, None);
     }
 
     #[tokio::test]

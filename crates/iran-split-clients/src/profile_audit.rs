@@ -1,3 +1,4 @@
+use crate::profile_parse::CheckedProfile;
 use ipnet::IpNet;
 use std::{
     net::IpAddr,
@@ -5,36 +6,20 @@ use std::{
 };
 use thiserror::Error;
 
-/// Directives that let a profile run code, or steal the interface.
-const FORBIDDEN_DIRECTIVES: [&str; 16] = [
-    "up",
-    "down",
-    "up-restart",
-    "route-up",
-    "route-pre-down",
-    "ipchange",
-    "learn-address",
-    "tls-verify",
-    "auth-user-pass-verify",
-    "client-connect",
-    "client-disconnect",
-    "plugin",
-    "script-security",
-    "daemon",
-    "log",
-    "log-append",
-];
-
 #[derive(Debug, Error)]
 pub enum OpenVpnProfileError {
     #[error("profile is unreadable")]
     Unreadable,
     #[error("profile must be a regular, non-symlink file")]
     NotRegularFile,
-    #[error("profile uses the '{0}' directive, which would run commands as root")]
+    #[error("profile uses '{0}', which BiFlow does not allow because OpenVPN runs as root")]
     ForbiddenDirective(String),
     #[error("profile has an unterminated inline block")]
     UnterminatedBlock,
+    #[error("profile has a line longer than OpenVPN accepts")]
+    LineTooLong,
+    #[error("profile has quoting or an inline block that cannot be read safely")]
+    Ambiguous,
     #[error("profile declares no remote server")]
     NoRemote,
 }
@@ -48,148 +33,52 @@ pub struct OpenVpnProfileFacts {
     pub server_networks: Vec<IpNet>,
 }
 
-/// Reads a `.ovpn` file and rejects anything that would run code as root.
+/// Reads a `.ovpn` file and rejects anything outside the directive allowlist.
 ///
 /// # Errors
 ///
 /// Returns [`OpenVpnProfileError`] when the file is missing, not a regular
-/// file, carries a script directive, or declares no `remote`.
+/// file, uses a directive a client profile does not need, or declares no
+/// `remote`.
 pub fn audit_openvpn_profile(path: &Path) -> Result<OpenVpnProfileFacts, OpenVpnProfileError> {
+    load_openvpn_profile(path).map(|(facts, _)| facts)
+}
+
+/// Reads and checks a profile once, so the copy `OpenVPN` runs is rendered
+/// from the same bytes that were checked.
+///
+/// # Errors
+///
+/// Same conditions as [`audit_openvpn_profile`].
+pub fn load_openvpn_profile(
+    path: &Path,
+) -> Result<(OpenVpnProfileFacts, CheckedProfile), OpenVpnProfileError> {
     let metadata = std::fs::symlink_metadata(path).map_err(|_| OpenVpnProfileError::Unreadable)?;
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
         return Err(OpenVpnProfileError::NotRegularFile);
     }
     let text = std::fs::read_to_string(path).map_err(|_| OpenVpnProfileError::Unreadable)?;
-    let mut remote_hosts = Vec::new();
-    let mut remote_port = None;
-    let mut inline_block: Option<String> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(open) = inline_block.as_deref() {
-            if line.eq_ignore_ascii_case(&format!("</{open}>")) {
-                inline_block = None;
-            }
-            continue;
-        }
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some(tag) = line
-            .strip_prefix('<')
-            .and_then(|rest| rest.strip_suffix('>'))
-        {
-            if !tag.starts_with('/') {
-                inline_block = Some(tag.to_ascii_lowercase());
-            }
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(directive) = parts.next() else {
-            continue;
-        };
-        let directive = directive.trim_start_matches("--").to_ascii_lowercase();
-        if FORBIDDEN_DIRECTIVES.contains(&directive.as_str()) {
-            return Err(OpenVpnProfileError::ForbiddenDirective(directive));
-        }
-        if directive == "remote" {
-            if let Some(host) = parts.next() {
-                remote_hosts.push(host.to_owned());
-                if remote_port.is_none() {
-                    remote_port = parts.next().and_then(|port| port.parse::<u16>().ok());
-                }
-            }
-        }
-    }
-    if inline_block.is_some() {
-        return Err(OpenVpnProfileError::UnterminatedBlock);
-    }
-    if remote_hosts.is_empty() {
-        return Err(OpenVpnProfileError::NoRemote);
-    }
-    let server_networks = remote_hosts
+    let profile = CheckedProfile::parse(&text)?;
+    let remotes = profile.remotes();
+    let server_networks = remotes
         .iter()
-        .filter_map(|host| host.parse::<IpAddr>().ok())
-        .filter_map(|address| match address {
-            IpAddr::V4(address) => IpNet::new(address.into(), 32).ok(),
-            IpAddr::V6(address) => IpNet::new(address.into(), 128).ok(),
-        })
+        .filter_map(|(host, _)| host.parse::<IpAddr>().ok())
+        .filter_map(|address| crate::public_host_exclude(address).ok())
         .collect();
-    Ok(OpenVpnProfileFacts {
-        remote_hosts,
-        remote_port,
+    let facts = OpenVpnProfileFacts {
+        remote_port: remotes.first().and_then(|(_, port)| *port),
+        remote_hosts: remotes.into_iter().map(|(host, _)| host).collect(),
         server_networks,
-    })
-}
-
-const CONFLICTING_DIRECTIVES: [&str; 12] = [
-    "redirect-gateway",
-    "redirect-private",
-    "block-outside-dns",
-    "block-ipv6",
-    "register-dns",
-    "dhcp-option",
-    "route",
-    "route-ipv6",
-    "route-metric",
-    "dev-node",
-    "ip-win32",
-    "resolv-retry",
-];
-
-/// Drops directives that would steal the system default route, DNS, or an
-/// existing TUN adapter, and legacy cipher negotiation that disables DCO.
-/// Inline certificates and keys are kept verbatim. Server pushes of the same
-/// options are ignored separately on the command line.
-#[must_use]
-pub fn sanitize_openvpn_profile(text: &str, windows: bool) -> String {
-    let mut sanitized = String::new();
-    let mut inline_block: Option<String> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(open) = inline_block.as_deref() {
-            sanitized.push_str(line);
-            sanitized.push('\n');
-            if trimmed.eq_ignore_ascii_case(&format!("</{open}>")) {
-                inline_block = None;
-            }
-            continue;
-        }
-        if let Some(tag) = trimmed
-            .strip_prefix('<')
-            .and_then(|rest| rest.strip_suffix('>'))
-        {
-            if !tag.starts_with('/') {
-                inline_block = Some(tag.to_ascii_lowercase());
-            }
-            sanitized.push_str(line);
-            sanitized.push('\n');
-            continue;
-        }
-        let directive = trimmed
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .trim_start_matches("--")
-            .to_ascii_lowercase();
-        // A legacy Windows `ncp-ciphers` list can include CBC even when the
-        // helper sets AEAD-only `data-ciphers`. OpenVPN 2.7 then disables DCO.
-        if CONFLICTING_DIRECTIVES.contains(&directive.as_str())
-            || (windows && directive == "ncp-ciphers")
-        {
-            continue;
-        }
-        sanitized.push_str(line);
-        sanitized.push('\n');
-    }
-    sanitized
+    };
+    Ok((facts, profile))
 }
 
 /// Helper-owned `OpenVPN` argv. Always includes `--route-noexec` and pins
 /// `--script-security 2` after `--config`.
 ///
 /// Level 2 is the minimum `OpenVPN` 2.7 accepts for its own `netsh` address
-/// setup. Level 0 blocks that command and the tunnel exits. The sanitized
-/// profile still has no `up` or `down` scripts, so user scripts are not run.
+/// setup. Level 0 blocks that command and the tunnel exits. The checked profile
+/// cannot name a script, so none is run.
 ///
 /// `pinned_remote` goes **before** `--config` so it becomes the first entry in
 /// `OpenVPN`'s connection list and wins over the profile's own `remote`. The
@@ -374,8 +263,10 @@ resolv-retry infinite
 not a real certificate
 </ca>
 ";
-        let sanitized = sanitize_openvpn_profile(source, true);
-        assert!(sanitized.contains("remote vpn.example.com 443"));
+        let sanitized = CheckedProfile::parse(source)
+            .expect("profile")
+            .render(Path::new("/profiles"), true);
+        assert!(sanitized.contains("remote \"vpn.example.com\" \"443\""));
         assert!(sanitized.contains("auth-user-pass"));
         assert!(sanitized.contains("not a real certificate"));
         assert!(!sanitized.contains("ncp-ciphers"));
@@ -417,7 +308,9 @@ not a real certificate
     #[test]
     fn linux_profile_keeps_its_cipher_negotiation() {
         let source = "client\nremote vpn.example.com 443\nncp-ciphers AES-256-CBC\n";
-        let sanitized = sanitize_openvpn_profile(source, false);
-        assert!(sanitized.contains("ncp-ciphers AES-256-CBC"));
+        let sanitized = CheckedProfile::parse(source)
+            .expect("profile")
+            .render(Path::new("/profiles"), false);
+        assert!(sanitized.contains("ncp-ciphers \"AES-256-CBC\""));
     }
 }

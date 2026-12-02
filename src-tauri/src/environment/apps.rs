@@ -328,7 +328,13 @@ pub(super) fn installed_hiddify(context: &CollectContext) -> HiddifyInfo {
     });
     info.misplaced_portable_executable = cfg!(windows)
         && executable.is_none()
-        && data_dir.is_some_and(|dir| dir.join("apps/Hiddify/Hiddify/Hiddify.exe").is_file());
+        && data_dir.is_some_and(|dir| {
+            dir.join("apps")
+                .join("Hiddify")
+                .join("Hiddify")
+                .join("Hiddify.exe")
+                .is_file()
+        });
     info
 }
 
@@ -340,18 +346,30 @@ fn hiddify_info(data_dir: Option<&Path>) -> HiddifyInfo {
         data_dir_found: true,
         ..HiddifyInfo::default()
     };
-    let preferences = dir.join("shared_preferences.json");
+    // The portable build keeps its files beside the executable, but Flutter
+    // still writes its preferences to the per-user folder, under a prefix.
+    let portable = dir.ends_with("hiddify_portable_data");
+    let prefix = if portable { "portable" } else { "flutter" };
+    let preferences = if portable {
+        crate::hiddify_reset::data_dir_candidates()
+            .into_iter()
+            .map(|candidate| candidate.join("shared_preferences.json"))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| dir.join("shared_preferences.json"))
+    } else {
+        dir.join("shared_preferences.json")
+    };
     if let Some(value) = read_json(&preferences) {
         let text = |key: &str| {
             value
-                .get(key)
+                .get(format!("{prefix}.{key}"))
                 .and_then(Value::as_str)
                 .map(|text| text.chars().take(40).collect())
         };
-        info.service_mode = text("flutter.service-mode");
-        info.region = text("flutter.region");
+        info.service_mode = text("service-mode");
+        info.region = text("region");
         info.started_by_user = value
-            .get("flutter.started_by_user")
+            .get(format!("{prefix}.started_by_user"))
             .and_then(Value::as_bool);
         info.preferences_modified = modified(&preferences);
     }
@@ -951,6 +969,7 @@ mod tests {
                 available: true,
                 authorized: true,
                 version: Some("6.2.0".into()),
+                tun_name: None,
             })),
         );
         let encoded = serde_json::to_string(&info).unwrap();

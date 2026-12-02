@@ -6,6 +6,7 @@
 mod local_proxy;
 mod openvpn;
 mod profile_audit;
+mod profile_parse;
 mod remote_pin;
 mod remote_resolver;
 
@@ -19,9 +20,10 @@ use tokio_util::sync::CancellationToken;
 pub use local_proxy::LocalProxyDriver;
 pub use openvpn::OpenVpnDriver;
 pub use profile_audit::{
-    audit_openvpn_profile, openvpn_arguments, sanitize_openvpn_profile, OpenVpnProfileError,
+    audit_openvpn_profile, load_openvpn_profile, openvpn_arguments, OpenVpnProfileError,
     OpenVpnProfileFacts,
 };
+pub use profile_parse::CheckedProfile;
 pub use remote_pin::{
     pin_profile_remote, recall_remote_pin, remember_remote_pin, select_remote_pin, PinnedRemote,
 };
@@ -153,6 +155,89 @@ pub fn process_bypass_union(
     rules
 }
 
+/// Drops local-proxy handles whose client was removed, disabled, or moved to
+/// another endpoint, and returns their ids. A handle keeps the endpoint it was
+/// verified with, so without this a live apply keeps routing to the old port.
+pub fn drop_outdated_handles(
+    clients: &[ClientInstance],
+    handles: &mut Vec<EgressHandle>,
+) -> Vec<ClientId> {
+    let mut dropped = Vec::new();
+    handles.retain(|handle| {
+        if handle.kind != EgressKind::LocalProxy {
+            return true;
+        }
+        let current = clients
+            .iter()
+            .find(|client| client.id == handle.client_id && client.enabled)
+            .and_then(local_proxy_endpoint);
+        let verified = handle
+            .outbound
+            .as_ref()
+            .and_then(|outbound| Some((outbound.server.clone()?, outbound.port?)));
+        let keep = current.is_some() && current == verified;
+        if !keep {
+            dropped.push(handle.client_id);
+        }
+        keep
+    });
+    dropped
+}
+
+/// Drops side-tunnel handles whose process the helper no longer runs, and
+/// returns their ids.
+pub fn drop_exited_tunnels(
+    running: &[uuid::Uuid],
+    handles: &mut Vec<EgressHandle>,
+) -> Vec<ClientId> {
+    let mut dropped = Vec::new();
+    handles.retain(|handle| {
+        let keep = handle.kind != EgressKind::OwnedSideTunnel
+            || running.contains(&handle.client_id.into());
+        if !keep {
+            dropped.push(handle.client_id);
+        }
+        keep
+    });
+    dropped
+}
+
+/// Shown on a client card after its tunnel process ended on its own.
+pub const SIDE_TUNNEL_EXITED: &str = "the tunnel stopped on its own; connect this client again";
+
+/// Removes credential files left by a run that did not exit cleanly.
+///
+/// `OpenVPN` re-reads the file on a soft restart, so a run keeps it until the
+/// tunnel stops. After a crash nothing owns it any more, and startup recovery
+/// has already ended the tunnel it belonged to.
+///
+/// # Errors
+///
+/// Returns the I/O error that kept the directory or a file from being cleared.
+pub fn clear_stale_auth_files(directory: &std::path::Path) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(cause) => return Err(cause),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let owned = name
+            .to_str()
+            .is_some_and(|name| name.starts_with(".tmp") || name.starts_with(AUTH_FILE_PREFIX));
+        if owned && entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Name prefix of a side-tunnel credential file.
+pub const AUTH_FILE_PREFIX: &str = "auth-";
+
 /// Local-proxy endpoint from an instance, when the config is that kind.
 #[must_use]
 pub fn local_proxy_endpoint(instance: &ClientInstance) -> Option<(String, u16)> {
@@ -262,6 +347,64 @@ pub fn synthesized_egress_handle(instance: &ClientInstance) -> Option<EgressHand
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn client_for(preset: PresetId) -> ClientInstance {
+        ClientInstance {
+            preset,
+            config: ClientConfig::from_preset(preset),
+            ..ClientInstance::hiddify_default(ClientId::new())
+        }
+    }
+
+    #[test]
+    fn a_moved_or_disabled_proxy_loses_its_verified_handle() {
+        let mut moved = client_for(PresetId::Hiddify);
+        let kept = client_for(PresetId::Happ);
+        let mut disabled = client_for(PresetId::Happ);
+        let mut handles: Vec<_> = [&moved, &kept, &disabled]
+            .into_iter()
+            .filter_map(synthesized_local_handle)
+            .collect();
+        assert_eq!(handles.len(), 3);
+        let ClientConfig::LocalProxy { port, .. } = &mut moved.config else {
+            panic!("local proxy fixture");
+        };
+        *port += 1;
+        disabled.enabled = false;
+        let (moved_id, kept_id, disabled_id) = (moved.id, kept.id, disabled.id);
+        let dropped = drop_outdated_handles(&[moved, kept, disabled], &mut handles);
+        assert_eq!(dropped, [moved_id, disabled_id]);
+        assert_eq!(handles.len(), 1);
+        assert_eq!(handles[0].client_id, kept_id);
+    }
+
+    #[test]
+    fn only_a_tunnel_the_helper_still_runs_keeps_its_handle() {
+        let proxy = synthesized_local_handle(&client_for(PresetId::Hiddify)).expect("proxy handle");
+        let tunnel = |id| EgressHandle {
+            client_id: id,
+            kind: EgressKind::OwnedSideTunnel,
+            ..proxy.clone()
+        };
+        let (alive, dead) = (ClientId::new(), ClientId::new());
+        let mut handles = vec![proxy.clone(), tunnel(alive), tunnel(dead)];
+        assert_eq!(drop_exited_tunnels(&[alive.into()], &mut handles), [dead]);
+        assert_eq!(handles.len(), 2);
+    }
+
+    #[test]
+    fn leftover_credential_files_are_removed_and_nothing_else() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        for name in [".tmpAb12", "auth-Cd34", "office.ovpn"] {
+            std::fs::write(directory.path().join(name), b"x").expect("fixture");
+        }
+        assert_eq!(clear_stale_auth_files(directory.path()).expect("clear"), 2);
+        assert!(directory.path().join("office.ovpn").is_file());
+        assert_eq!(
+            clear_stale_auth_files(&directory.path().join("missing")).expect("missing"),
+            0
+        );
+    }
 
     #[test]
     fn catalog_lists_every_planned_preset() {

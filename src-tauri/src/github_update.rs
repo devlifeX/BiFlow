@@ -412,19 +412,22 @@ async fn install_deb(package: &Path) -> Result<(), String> {
     }
 }
 
+/// The package sits in a folder created for this update alone. A fixed name in
+/// the shared temporary folder could be prepared by another local user first.
+fn beside_package(package: &Path, name: &str) -> Result<PathBuf, String> {
+    package
+        .parent()
+        .filter(|parent| parent.is_absolute())
+        .map(|parent| parent.join(name))
+        .ok_or_else(|| "the update package has no staging folder".to_owned())
+}
+
 async fn install_appimage(package: &Path) -> Result<(), String> {
     let Some(appimage) = std::env::var_os("APPIMAGE") else {
         return Err("APPIMAGE is not set".into());
     };
     let dest = PathBuf::from(appimage);
-    let script = std::env::temp_dir()
-        .join("biflow-update")
-        .join("apply-update.sh");
-    if let Some(parent) = script.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
+    let script = beside_package(package, "apply-update.sh")?;
     let body = format!(
         "#!/bin/sh\nPID={}\nSRC={}\nDST={}\nwhile kill -0 \"$PID\" 2>/dev/null; do sleep 1; done\nmv -f \"$SRC\" \"$DST\"\nchmod +x \"$DST\"\nexec \"$DST\"\n",
         std::process::id(),
@@ -458,15 +461,8 @@ async fn install_nsis(
     current_exe: &Path,
     expected_version: &str,
 ) -> Result<(), String> {
-    let script = std::env::temp_dir()
-        .join("biflow-update")
-        .join("apply-update.ps1");
+    let script = beside_package(package, "apply-update.ps1")?;
     let body = nsis_update_script(std::process::id(), package, current_exe, expected_version);
-    if let Some(parent) = script.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
     tokio::fs::write(&script, body)
         .await
         .map_err(|error| error.to_string())?;
@@ -557,6 +553,17 @@ fn sh_single_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_scripts_are_written_beside_the_package() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let package = directory.path().join("BiFlow.AppImage");
+        assert_eq!(
+            beside_package(&package, "apply-update.sh").expect("script path"),
+            directory.path().join("apply-update.sh")
+        );
+        assert!(beside_package(Path::new("BiFlow.AppImage"), "apply-update.sh").is_err());
+    }
 
     #[test]
     fn normalize_strips_v_and_pads() {

@@ -16,6 +16,9 @@ const USER_AGENT: &str = concat!("BiFlow/", env!("CARGO_PKG_VERSION"));
 const MAX_DOWNLOAD_BYTES: usize = 180 * 1024 * 1024;
 const HIDDIFY_VERSION: &str = "v5.9.15";
 const HIDDIFY_LINUX_APPIMAGE: &str = "Hiddify-Linux-x64.AppImage";
+const HIDDIFY_MACOS_DMG: &str = "Hiddify-MacOS.dmg";
+/// Where the portable Windows build keeps subscriptions and settings.
+const HIDDIFY_PORTABLE_DATA: &str = "hiddify_portable_data";
 const HIDDIFY_LINUX_SHA256: &str =
     "07e6565e8479a6789ca6456924a91ce886e7167f83864f0ba20bc328e9b6e4cb";
 const HIDDIFY_WINDOWS_ZIP_SHA256: &str =
@@ -107,6 +110,9 @@ pub struct InstallResult {
 
 #[must_use]
 pub fn hiddify_candidates(data: &Path) -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return macos_hiddify_candidates(data, dirs::home_dir().as_deref());
+    }
     let mut candidates = vec![
         data.join("bin").join("hiddify"),
         data.join("bin").join("hiddify-app"),
@@ -154,6 +160,38 @@ pub fn hiddify_candidates(data: &Path) -> Vec<PathBuf> {
     }
     candidates.extend(lookup_on_path(&["hiddify", "hiddify-app", "Hiddify"]));
     candidates
+}
+
+/// Hiddify on macOS is an application bundle. A plain binary in the managed
+/// folder is accepted only when it is a macOS program: an earlier release
+/// stored the Linux `AppImage` there (ADR 0141).
+fn macos_hiddify_candidates(data: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let inner = |bundle: PathBuf| bundle.join("Contents").join("MacOS").join("Hiddify");
+    let mut bundles = vec![
+        data.join("apps").join("Hiddify.app"),
+        PathBuf::from("/Applications").join("Hiddify.app"),
+    ];
+    if let Some(home) = home {
+        bundles.push(home.join("Applications").join("Hiddify.app"));
+    }
+    let mut candidates: Vec<PathBuf> = bundles.into_iter().map(inner).collect();
+    candidates.extend(
+        [
+            data.join("bin").join("hiddify"),
+            PathBuf::from("/usr/local/bin/hiddify"),
+            PathBuf::from("/opt/homebrew/bin/hiddify"),
+        ]
+        .into_iter()
+        .filter(|path| starts_like_macos_program(path)),
+    );
+    candidates
+}
+
+fn starts_like_macos_program(path: &Path) -> bool {
+    let mut magic = [0_u8; 4];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_ok_and(|()| is_macho(&magic))
 }
 
 #[must_use]
@@ -287,6 +325,16 @@ pub fn install_guide(id: DependencyId) -> InstallGuide {
                 "Finish setup, then restart BiFlow and press Connect.".into(),
             ],
         },
+        (DependencyId::Hiddify, "macos") => InstallGuide {
+            id: id.as_str(),
+            title: "Install Hiddify on macOS".into(),
+            download_url: hiddify_macos_url(),
+            steps: vec![
+                format!("Download {HIDDIFY_MACOS_DMG} from the official GitHub release."),
+                "Open it and drag Hiddify into Applications.".into(),
+                "Open Hiddify once, then return to BiFlow and press Connect.".into(),
+            ],
+        },
         (DependencyId::Hiddify, _) => InstallGuide {
             id: id.as_str(),
             title: "Install Hiddify on Linux".into(),
@@ -349,6 +397,25 @@ pub async fn install_dependency(
     );
     fs::create_dir_all(data.join("bin"))?;
     fs::create_dir_all(data.join("apps"))?;
+    if id == DependencyId::Hiddify && cfg!(target_os = "macos") {
+        // The publisher ships a disk image the user drags into Applications.
+        // The guide opens it; there is nothing BiFlow can install by itself.
+        warn!(
+            event = "dependency.manual_install_required",
+            section = "dependencies",
+            initiator = "dependency_installer",
+            cause = "macos_disk_image",
+            trace_route = "tauri_command->dependency_installer->install_guide",
+            dependency_id = "hiddify",
+            "Hiddify must be installed by hand on macOS"
+        );
+        return Ok(InstallResult {
+            id: id.as_str(),
+            installed: false,
+            path: None,
+            guide: install_guide(id),
+        });
+    }
     let path = match id {
         DependencyId::Hiddify => install_hiddify(data).await?,
         DependencyId::Mihomo => install_mihomo(data, bundled_dependencies).await?,
@@ -411,15 +478,18 @@ async fn install_hiddify_linux(data: &Path) -> Result<PathBuf, DepsError> {
 }
 
 async fn install_hiddify_windows(data: &Path) -> Result<PathBuf, DepsError> {
-    if let Ok(bytes) = download(&hiddify_windows_portable_url()).await {
-        verify_sha256(&bytes, HIDDIFY_WINDOWS_ZIP_SHA256)?;
-        return install_hiddify_portable(&bytes, &data.join("apps"));
-    }
+    let portable_error = match download(&hiddify_windows_portable_url()).await {
+        Ok(bytes) => {
+            verify_sha256(&bytes, HIDDIFY_WINDOWS_ZIP_SHA256)?;
+            return install_hiddify_portable(&bytes, &data.join("apps"));
+        }
+        Err(cause) => cause,
+    };
     warn!(
         event = "dependency.portable_download_failed",
         section = "dependencies",
         initiator = "dependency_installer",
-        cause = "portable_fetch_failed",
+        cause = %portable_error,
         trace_route = "dependency_installer->hiddify_setup_fallback",
         dependency_id = "hiddify",
         "portable Hiddify download failed; fetching the setup executable"
@@ -496,6 +566,25 @@ fn install_hiddify_portable(bytes: &[u8], apps: &Path) -> Result<PathBuf, DepsEr
         }
         return Err(cause.into());
     }
+    if backed_up {
+        if let Err(cause) = carry_portable_data(&backup, &destination) {
+            warn!(
+                event = "dependency.portable_data_kept_in_backup",
+                section = "dependencies",
+                initiator = "dependency_installer",
+                cause = %cause.kind(),
+                trace_route = "dependency_installer->hiddify_portable->carry_data",
+                dependency_id = "hiddify",
+                "Hiddify's own data could not be moved; the previous folder is restored"
+            );
+            return Err(restore_previous_portable(
+                staging,
+                &destination,
+                &backup,
+                cause,
+            ));
+        }
+    }
     if let Err(cause) = staging.close() {
         warn!(
             event = "dependency.staging_cleanup_failed",
@@ -508,6 +597,44 @@ fn install_hiddify_portable(bytes: &[u8], apps: &Path) -> Result<PathBuf, DepsEr
         );
     }
     Ok(destination.join("Hiddify.exe"))
+}
+
+/// Moves subscriptions and settings from the replaced folder into the new one.
+/// They sit beside the executable, or one level deeper after the old installer
+/// extracted the archive into a nested folder.
+fn carry_portable_data(previous: &Path, installed: &Path) -> std::io::Result<()> {
+    let sources = [
+        previous.join(HIDDIFY_PORTABLE_DATA),
+        previous.join("Hiddify").join(HIDDIFY_PORTABLE_DATA),
+    ];
+    let mut names = [
+        HIDDIFY_PORTABLE_DATA.to_owned(),
+        format!("{HIDDIFY_PORTABLE_DATA}.nested"),
+    ]
+    .into_iter();
+    for source in sources.iter().filter(|source| source.is_dir()) {
+        let Some(name) = names.next() else { break };
+        fs::rename(source, installed.join(name))?;
+    }
+    Ok(())
+}
+
+/// Puts the previous folder back after its data could not be carried over.
+fn restore_previous_portable(
+    staging: tempfile::TempDir,
+    destination: &Path,
+    backup: &Path,
+    cause: std::io::Error,
+) -> DepsError {
+    let rejected = staging.path().join("rejected");
+    let restored = carry_portable_data(destination, backup)
+        .and_then(|()| fs::rename(destination, rejected))
+        .and_then(|()| fs::rename(backup, destination));
+    if restored.is_err() {
+        // Everything stays on disk: neither copy of the data may be deleted.
+        let _retained_backup_directory = staging.keep();
+    }
+    cause.into()
 }
 
 async fn install_mihomo(data: &Path, bundled_dependencies: &Path) -> Result<PathBuf, DepsError> {
@@ -644,6 +771,12 @@ fn hiddify_linux_appimage_url() -> String {
     )
 }
 
+fn hiddify_macos_url() -> String {
+    format!(
+        "https://github.com/hiddify/hiddify-app/releases/download/{HIDDIFY_VERSION}/{HIDDIFY_MACOS_DMG}"
+    )
+}
+
 fn hiddify_windows_setup_url() -> String {
     format!(
         "https://github.com/hiddify/hiddify-app/releases/download/{HIDDIFY_VERSION}/Hiddify-Windows-Setup-x64.exe"
@@ -748,8 +881,18 @@ async fn download_with_client(url: &str, direct: bool) -> Result<Vec<u8>, String
     Ok(bytes.to_vec())
 }
 
+/// Keeps the reason (DNS, TLS, refused) and leaves the address out.
 fn download_error(error: reqwest::Error) -> String {
-    error.without_url().to_string()
+    use std::error::Error as _;
+    let error = error.without_url();
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
 
 fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, DepsError> {
@@ -896,7 +1039,13 @@ fn external_url_command(url: &str, platform: &str) -> Result<tokio::process::Com
 pub async fn open_allowlisted_url(url: &str) -> Result<(), DepsError> {
     let platform = std::env::consts::OS;
     let mut command = external_url_command(url, platform)?;
-    wait_for_browser_handoff(&mut command, platform, Duration::from_secs(5)).await
+    wait_for_browser_handoff(&mut command, platform, browser_handoff_limit(platform)).await
+}
+
+/// Windows starts `PowerShell` for the handoff, and a cold start behind a virus
+/// scanner can take far longer than the handoff itself.
+fn browser_handoff_limit(platform: &str) -> Duration {
+    Duration::from_secs(if platform == "windows" { 30 } else { 5 })
 }
 
 async fn wait_for_browser_handoff(
@@ -997,6 +1146,8 @@ mod tests {
             guide.download_url,
             if cfg!(target_os = "windows") {
                 hiddify_windows_setup_url()
+            } else if cfg!(target_os = "macos") {
+                hiddify_macos_url()
             } else {
                 hiddify_linux_appimage_url()
             }
@@ -1033,6 +1184,139 @@ mod tests {
 
         assert!(install_hiddify_portable(&archive(&["Hiddify/unrelated.exe"]), &apps).is_err());
         assert_eq!(fs::read(installed).unwrap(), b"fixture");
+    }
+
+    fn portable_archive() -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "Hiddify/Hiddify.exe",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(b"new").unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn reinstalling_portable_hiddify_keeps_the_users_subscriptions() {
+        for nested in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let apps = root.path().join("apps");
+            let destination = apps.join("Hiddify");
+            let owner = if nested {
+                destination.join("Hiddify")
+            } else {
+                destination.clone()
+            };
+            let data = owner.join(HIDDIFY_PORTABLE_DATA);
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("db.sqlite"), b"subscriptions").unwrap();
+            install_hiddify_portable(&portable_archive(), &apps).unwrap();
+            let kept = destination.join(HIDDIFY_PORTABLE_DATA).join("db.sqlite");
+            assert_eq!(fs::read(kept).unwrap(), b"subscriptions", "nested={nested}");
+            assert_eq!(fs::read(destination.join("Hiddify.exe")).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn both_portable_data_folders_survive_a_reinstall() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("Hiddify");
+        for (folder, text) in [
+            (destination.clone(), "outer"),
+            (destination.join("Hiddify"), "inner"),
+        ] {
+            let data = folder.join(HIDDIFY_PORTABLE_DATA);
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("db.sqlite"), text).unwrap();
+        }
+        install_hiddify_portable(&portable_archive(), root.path()).unwrap();
+        for (folder, text) in [
+            (HIDDIFY_PORTABLE_DATA.to_owned(), "outer"),
+            (format!("{HIDDIFY_PORTABLE_DATA}.nested"), "inner"),
+        ] {
+            let kept = destination.join(folder).join("db.sqlite");
+            assert_eq!(fs::read_to_string(kept).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_failed_data_move_restores_the_previous_folder() {
+        let staging = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("Hiddify");
+        let backup = staging.path().join("previous");
+        fs::create_dir_all(destination.join(HIDDIFY_PORTABLE_DATA)).unwrap();
+        fs::write(
+            destination.join(HIDDIFY_PORTABLE_DATA).join("db.sqlite"),
+            b"subscriptions",
+        )
+        .unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("old.txt"), b"old").unwrap();
+        let cause = std::io::Error::other("locked");
+        restore_previous_portable(staging, &destination, &backup, cause);
+        assert!(destination.join("old.txt").is_file());
+        assert!(destination
+            .join(HIDDIFY_PORTABLE_DATA)
+            .join("db.sqlite")
+            .is_file());
+    }
+
+    #[test]
+    fn macos_finds_the_application_and_ignores_a_stored_linux_file() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let home = root.path().join("home");
+        fs::create_dir_all(data.join("bin")).unwrap();
+        fs::write(data.join("bin").join("hiddify"), b"\x7fELF linux").unwrap();
+        let binary = home
+            .join("Applications")
+            .join("Hiddify.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("Hiddify");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"app").unwrap();
+        let candidates = macos_hiddify_candidates(&data, Some(&home));
+        assert!(candidates.contains(&binary));
+        assert!(!candidates.contains(&data.join("bin").join("hiddify")));
+        assert!(candidates
+            .iter()
+            .all(|path| !path.to_string_lossy().contains("AppImage")));
+        fs::write(
+            data.join("bin").join("hiddify"),
+            [0xcf, 0xfa, 0xed, 0xfe, 0, 0],
+        )
+        .unwrap();
+        assert!(macos_hiddify_candidates(&data, Some(&home))
+            .contains(&data.join("bin").join("hiddify")));
+    }
+
+    #[test]
+    fn windows_gets_time_to_start_powershell() {
+        assert!(browser_handoff_limit("windows") >= Duration::from_secs(20));
+        assert_eq!(browser_handoff_limit("linux"), Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_names_its_reason_but_not_the_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let url = format!("http://{address}/private-path");
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .expect_err("nothing listens");
+        let message = download_error(error);
+        assert!(!message.contains("private-path"), "{message}");
+        assert!(message.contains(": "), "{message}");
     }
 
     #[test]

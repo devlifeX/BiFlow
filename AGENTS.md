@@ -37,6 +37,7 @@ If a required command fails or emits a warning from project code, fix it in the 
 
 - Read the current per-user `biflow/debug.log` first when diagnosing a runtime report. It is permanent newline-delimited JSON across application sessions and is also included by **Diagnostics → Export**. Do not assume it exists before the app has launched, and do not commit a generated `debug.log`.
 - Every new or changed desktop user action, background task, platform/helper boundary, warning, ignored failure, and error path in Rust must emit structured `tracing` events that reach `debug.log`. Reuse the command trace helpers in `src-tauri/src/diagnostics.rs` at Tauri boundaries. The separately privileged helper must emit the same safe fields to its service journal; the desktop records each helper request and result in `debug.log` without making the root service write into a user's data directory.
+- A command or check that repeats on a timer uses `diagnostics::trace_poll` or `record_poll`, which log only a change of outcome (ADR 0143). Never put `trace_action` or an `info!` success event on a timer.
 - Action events must identify `event`, `section`, `initiator`, `cause`, and `trace_route`; use a stable operation/request UUID as `trace_id` when available. Never log passwords, controller secrets, tokens, credentials, subscription links, raw URLs, full settings, direct-rule values, diagnostic targets, or unredacted user content.
 - Do not ignore fallible Rust operations with `let _ =` unless failure is provably irrelevant. Log the warning/error and cause when execution continues, and preserve a regression test for diagnostic lifecycle, redaction, and file-size behavior.
 - `debug.log` stays in append mode across process launches and is flushed after every event. Do not truncate, rotate, cap, or delete it automatically on startup or shutdown. Only the explicit Diagnostics delete action clears its contents; it must keep the active file handle usable and resume logging immediately.
@@ -70,6 +71,33 @@ If a required command fails or emits a warning from project code, fix it in the 
 - Runtime UI and Tauri bootstrap read `version` directly (`__APP_VERSION__` / `include_str!`).
 
 ## Lessons
+
+- A path or a file that reaches the helper over IPC is attacker input, even
+  from the authorized user: the helper is root and the desktop is not. "Regular,
+  non-symlink file" is not trust. Check who can change the file and every
+  directory above it (ADR 0141).
+- Do not filter another program's config language with a list of bad words.
+  OpenVPN quotes, includes, escapes, `setenv opt`, and closes an inline block on
+  a prefix. Parse it once, allow a known list, and run the rendered copy.
+- A dropped future is not a rollback. A timeout around a multi-step operation
+  needs its own cleanup step and a test that asserts the released state, not
+  only that the lifecycle lock cleared (ADR 0144).
+- Returning Ok because "the same kind of operation is already busy" lets two
+  callers run together. Serialize work that shares a prepared generation, and
+  re-check the phase after waiting.
+- Replacing an application folder deletes whatever the app keeps beside its
+  executable. Hiddify's portable build stores subscriptions there. Read the
+  upstream source for its data folder before removing the old one.
+- Go encodes a nil slice as `null`. `#[serde(default)]` does not accept it, so
+  an idle Mihomo produced "error decoding response body". Run the bundled
+  binary with no traffic when writing a controller fixture.
+- A permanent log plus a one-second poll grew to 4.8 GB. Measure bytes per
+  minute with the window open when adding an event.
+- Never print files from the side-tunnel data folder while diagnosing. They can
+  hold VPN credentials; list names and sizes only. `NamedTempFile` is not
+  deleted by a crash, so clear leftovers at startup.
+- `cfg(unix)` constants used by a shared type are dead code in the Windows
+  library build. Run `cargo xwin clippy` after changing the helper.
 
 - Hiddify can rename Linux release assets and wrap its Windows portable files
   in an outer directory. Verify the publisher's asset names and SHA-256 values,

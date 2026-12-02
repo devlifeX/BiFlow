@@ -403,6 +403,9 @@ struct BootstrapResult {
     cloud_rules: CloudRulesStatus,
     dependencies: Vec<deps::DependencyStatus>,
     network_status: network::NetworkStatus,
+    /// Why the settings differ from what the user saved: `last_saved` or
+    /// `defaults`. `None` on a normal start.
+    settings_recovered: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -605,6 +608,7 @@ async fn bootstrap_app(app: AppHandle) -> Result<BootstrapResult, String> {
                 .map_err(|error| error.to_string())?,
             dependencies: deps::dependency_status(&services.paths.data),
             network_status: network::NetworkStatus::default(),
+            settings_recovered: settings_recovered(),
         })
     })
     .await
@@ -612,12 +616,9 @@ async fn bootstrap_app(app: AppHandle) -> Result<BootstrapResult, String> {
 
 #[tauri::command]
 async fn get_network_status(app: AppHandle) -> Result<network::NetworkStatus, String> {
-    diagnostics::trace_action(
-        "network",
-        "tauri_command",
-        "get_network_status",
-        async move { Ok(services(&app)?.network.check().await) },
-    )
+    diagnostics::trace_poll("network", "get_network_status", async move {
+        Ok(services(&app)?.network.check().await)
+    })
     .await
 }
 
@@ -679,12 +680,9 @@ const TRAFFIC_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[tauri::command]
 async fn get_traffic_totals(app: AppHandle) -> Result<traffic::TrafficTotals, String> {
-    diagnostics::trace_action(
-        "traffic",
-        "tauri_command",
-        "get_traffic_totals",
-        async move { Ok::<_, String>(sample_traffic(services(&app)?).await) },
-    )
+    diagnostics::trace_poll("traffic", "get_traffic_totals", async move {
+        Ok::<_, String>(sample_traffic(services(&app)?).await)
+    })
     .await
 }
 
@@ -701,16 +699,12 @@ async fn sample_traffic(services: &AppServices) -> traffic::TrafficTotals {
     );
     let (sample, bypass_names) = if connected {
         match session_traffic_sample(services).await {
-            Ok((sample, names)) => (Some(sample), names),
+            Ok((sample, names)) => {
+                diagnostics::record_poll("traffic", "sample_traffic", None);
+                (Some(sample), names)
+            }
             Err(cause) => {
-                warn!(
-                    event = "traffic.session_probe_failed",
-                    section = "traffic",
-                    initiator = "get_traffic_totals",
-                    cause = %cause,
-                    trace_route = "tauri_command->mihomo_controller",
-                    "session traffic sample was unavailable; keeping the last total"
-                );
+                diagnostics::record_poll("traffic", "sample_traffic", Some(&cause));
                 (None, std::collections::BTreeSet::new())
             }
         }
@@ -742,6 +736,8 @@ async fn session_traffic_sample(
     .map_err(|error| error.to_string())?;
     let platform = if cfg!(windows) {
         iran_split_mihomo::Platform::Windows
+    } else if cfg!(target_os = "macos") {
+        iran_split_mihomo::Platform::Macos
     } else {
         iran_split_mihomo::Platform::Linux
     };
@@ -757,31 +753,17 @@ async fn session_traffic_sample(
 
 #[tauri::command]
 async fn list_active_connections(app: AppHandle) -> Result<Vec<ActiveConnection>, String> {
-    diagnostics::trace_action(
-        "connections",
-        "tauri_command",
-        "list_active_connections",
-        async move {
-            let services = services(&app)?;
-            if !matches!(
-                services.engine.snapshot().phase,
-                StackPhase::Running | StackPhase::Degraded
-            ) {
-                return Ok(Vec::new());
-            }
-            let rows = active_mihomo_connections(services).await?;
-            info!(
-                event = "connections.listed",
-                section = "connections",
-                initiator = "tauri_command",
-                cause = "diagnostics_poll",
-                trace_route = "tauri_command->mihomo_controller",
-                count = rows.len(),
-                "listed live Mihomo connections without host values"
-            );
-            Ok(rows)
-        },
-    )
+    diagnostics::trace_poll("connections", "list_active_connections", async move {
+        let services = services(&app)?;
+        if !matches!(
+            services.engine.snapshot().phase,
+            StackPhase::Running | StackPhase::Degraded
+        ) {
+            return Ok(Vec::new());
+        }
+        let rows = active_mihomo_connections(services).await?;
+        Ok(rows)
+    })
     .await
 }
 
@@ -979,7 +961,8 @@ async fn prepare_stack_start<R: Runtime>(app: &AppHandle<R>) -> Result<(), Strin
         .helper_version
         .as_deref()
         .is_some_and(|version| version == version::app_version());
-    let helper_needs_reinstall = helper_ready && !helper_version_matches;
+    let helper_needs_reinstall =
+        helper_ready && (!helper_version_matches || helper_tun_name_differs(services).await);
     let statuses = deps::dependency_status(&services.paths.data);
     let hiddify_required = services
         .config_store
@@ -1029,7 +1012,7 @@ async fn prepare_stack_start<R: Runtime>(app: &AppHandle<R>) -> Result<(), Strin
             event = "connect.helper_reinstall_required",
             section = "stack",
             initiator = "prepare_stack_start",
-            cause = "helper_version_mismatch",
+            cause = "helper_version_or_tun_name_mismatch",
             trace_route = "start_stack->prepare_stack_start->install_helper",
             "reinstalling the privileged helper to match the app version"
         );
@@ -1041,6 +1024,45 @@ async fn prepare_stack_start<R: Runtime>(app: &AppHandle<R>) -> Result<(), Strin
     }
     services.engine.refresh_health().await;
     Ok(())
+}
+
+/// The helper only manages the TUN named in its own configuration. After a
+/// rename in Settings it has to be reinstalled, or cleanup looks for the old
+/// interface (ADR 0141). A helper that reports no name is left alone.
+async fn helper_tun_name_differs(services: &AppServices) -> bool {
+    let Ok(status) = services.backend.helper_status().await else {
+        return false;
+    };
+    let Ok(config) = services.config_store.load() else {
+        return false;
+    };
+    status
+        .tun_name
+        .is_some_and(|name| name != config.mihomo.tun_name)
+}
+
+/// Mihomo binds these once, when it starts. Saving new values under a running
+/// stack points every controller call at a port nothing listens on.
+fn changes_bound_endpoints(
+    current: &iran_split_config::MihomoConfig,
+    draft: &iran_split_config::MihomoConfig,
+) -> bool {
+    current.controller_host != draft.controller_host
+        || current.controller_port != draft.controller_port
+        || current.mixed_port != draft.mixed_port
+        || current.dns_port != draft.dns_port
+        || current.tun_name != draft.tun_name
+}
+
+/// A failed start counts as detached: a port that is already taken can only
+/// be fixed by choosing another one.
+fn settings_endpoints_are_free(snapshot: &StackSnapshot) -> bool {
+    snapshot.busy.is_none()
+        && match snapshot.phase {
+            StackPhase::Stopped | StackPhase::Uninitialized | StackPhase::Paused => true,
+            StackPhase::Error => snapshot.mihomo.phase != ComponentPhase::Running,
+            _ => false,
+        }
 }
 
 async fn install_required_dependency(
@@ -1197,6 +1219,22 @@ async fn save_settings(
             .controller_secret
             .clone_from(&current.mihomo.controller_secret);
         draft.sanitize_default_route();
+        let snapshot = services.engine.snapshot();
+        let detached = settings_endpoints_are_free(&snapshot);
+        if !detached && changes_bound_endpoints(&current.mihomo, &draft.mihomo) {
+            warn!(
+                event = "settings.save_refused",
+                section = "settings",
+                initiator = "tauri_command",
+                cause = "stack_is_running",
+                trace_route = "tauri_command->save_settings",
+                "port and tunnel-name changes wait until the stack is stopped"
+            );
+            return Err(
+                "Disconnect before changing the ports or the tunnel name, then save again."
+                    .to_owned(),
+            );
+        }
         let saved = services
             .config_store
             .save(draft, expected_revision)
@@ -1246,7 +1284,7 @@ async fn discard_client_pins(
                 document.revision = document.revision.saturating_add(1);
                 services
                     .rules
-                    .restore(document.clone())
+                    .restore(document.clone(), expected_revision)
                     .await
                     .map_err(|error| error.to_string())?;
             }
@@ -1282,7 +1320,7 @@ async fn reassign_client_pins(
                 document.revision = document.revision.saturating_add(1);
                 services
                     .rules
-                    .restore(document.clone())
+                    .restore(document.clone(), expected_revision)
                     .await
                     .map_err(|error| error.to_string())?;
             }
@@ -1612,11 +1650,18 @@ async fn persist_and_apply_rules(
             trace_route = "tauri_command->engine->apply_user_rules",
             "live rule apply failed; restoring the previous document"
         );
-        services
-            .rules
-            .restore(previous)
-            .await
-            .map_err(|error| error.to_string())?;
+        // A change saved meanwhile is newer than this one and stays.
+        if let Err(restore_error) = services.rules.restore(previous, next.revision).await {
+            warn!(
+                event = "rules.restore_skipped",
+                section = "rules",
+                initiator = "tauri_command",
+                cause = %restore_error,
+                trace_route = "tauri_command->rule_manager->restore",
+                "the previous document was not restored"
+            );
+            return Err(format!("{cause}; {restore_error}"));
+        }
         return Err(cause.to_string());
     }
     Ok(next)
@@ -2140,6 +2185,7 @@ fn spawn_environment_snapshot<R: Runtime>(app: &AppHandle<R>, trigger: &'static 
                 Err(_) => Err("helper status timed out".to_owned()),
             };
         let data = services.paths.data.clone();
+        let hiddify_executable = deps::first_existing(&deps::hiddify_candidates(&data));
         let context = environment::CollectContext {
             app_version: version::app_version().to_owned(),
             config,
@@ -2153,8 +2199,8 @@ fn spawn_environment_snapshot<R: Runtime>(app: &AppHandle<R>, trigger: &'static 
                 github_update::InstallKind::Dmg => "dmg",
             },
             mihomo_path: deps::first_existing(&deps::mihomo_candidates(&data)),
-            hiddify_executable: deps::first_existing(&deps::hiddify_candidates(&data)),
-            hiddify_data_dir: hiddify_reset::resolve_data_dir(),
+            hiddify_data_dir: hiddify_reset::resolve_data_dir(hiddify_executable.as_deref()),
+            hiddify_executable,
             data_dir: Some(data),
         };
         environment::snapshot(trigger, context).await;
@@ -3348,9 +3394,21 @@ fn create_services(app: &AppHandle) -> Result<AppServices, String> {
     let paths = AppPaths::discover(app)?;
     verify_diagnostics_path(&paths);
     let config_store = ConfigStore::new(&paths.config, RuntimeProfile::clone(profile::runtime()));
-    let config = config_store
-        .load_or_create()
+    let (config, recovery) = config_store
+        .load_or_recover()
         .map_err(|error| error.to_string())?;
+    if let Some(recovery) = recovery {
+        SETTINGS_RECOVERED.set(recovery.source.as_str()).ok();
+        warn!(
+            event = "settings.recovered",
+            section = "startup",
+            initiator = "create_services",
+            cause = recovery.cause,
+            trace_route = "application_process->create_services->config_store",
+            source = recovery.source.as_str(),
+            "unreadable settings were set aside and replaced"
+        );
+    }
     let legacy_pins = iran_split_rules::LegacyPinClients {
         vpn: config.hiddify_client().map(|client| client.id),
         openvpn: config
@@ -3464,6 +3522,26 @@ fn create_services(app: &AppHandle) -> Result<AppServices, String> {
             },
         ))
     };
+    match iran_split_clients::clear_stale_auth_files(&paths.data.join("side-tunnel")) {
+        Ok(0) => {}
+        Ok(removed) => info!(
+            event = "side_tunnel.stale_credentials_removed",
+            section = "startup",
+            initiator = "create_services",
+            cause = "previous_run_did_not_exit_cleanly",
+            trace_route = "application_process->create_services->side_tunnel",
+            removed,
+            "removed side-tunnel credential files left by an earlier run"
+        ),
+        Err(cause) => warn!(
+            event = "side_tunnel.stale_credentials_kept",
+            section = "startup",
+            initiator = "create_services",
+            cause = %cause.kind(),
+            trace_route = "application_process->create_services->side_tunnel",
+            "side-tunnel credential files from an earlier run could not be removed"
+        ),
+    }
     let runtime = tauri::async_runtime::handle();
     let engine = Engine::new(Arc::clone(&backend), runtime.inner());
     let rules = RuleManager::load_with_legacy(
@@ -3747,6 +3825,13 @@ fn replace_tray_menu<R: Runtime>(app: &AppHandle<R>, key: tray::TrayMenuKey) -> 
         return false;
     }
     true
+}
+
+/// Set once when startup had to replace unreadable settings.
+static SETTINGS_RECOVERED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+fn settings_recovered() -> Option<&'static str> {
+    SETTINGS_RECOVERED.get().copied()
 }
 
 static TRAY_MENU: std::sync::Mutex<Option<tray::TrayMenuKey>> = std::sync::Mutex::new(None);
@@ -4442,6 +4527,50 @@ mod tests {
     /// Controller port, TUN name, and generation identity are three separate
     /// axes of isolation. Remapping the ports must not disturb the TUN name or
     /// leave the production identity partially applied.
+    #[test]
+    fn ports_can_be_changed_after_a_failed_start_but_not_while_running() {
+        let mut snapshot = StackSnapshot {
+            phase: StackPhase::Error,
+            ..StackSnapshot::default()
+        };
+        assert!(settings_endpoints_are_free(&snapshot));
+        snapshot.mihomo.phase = ComponentPhase::Running;
+        assert!(!settings_endpoints_are_free(&snapshot));
+        snapshot.mihomo.phase = ComponentPhase::Stopped;
+        for (phase, free) in [
+            (StackPhase::Stopped, true),
+            (StackPhase::Paused, true),
+            (StackPhase::Running, false),
+            (StackPhase::Degraded, false),
+        ] {
+            snapshot.phase = phase;
+            assert_eq!(settings_endpoints_are_free(&snapshot), free, "{phase:?}");
+        }
+        snapshot.phase = StackPhase::Stopped;
+        snapshot.busy = Some(LifecycleBusy::Connecting);
+        assert!(!settings_endpoints_are_free(&snapshot));
+    }
+
+    #[test]
+    fn only_values_mihomo_binds_at_start_wait_for_a_disconnect() {
+        let current = iran_split_config::MihomoConfig::default();
+        assert!(!changes_bound_endpoints(&current, &current));
+        let mut logging = current.clone();
+        logging.direct_dns_servers = vec!["192.0.2.1".into()];
+        assert!(!changes_bound_endpoints(&current, &logging));
+        let edits: [fn(&mut iran_split_config::MihomoConfig); 4] = [
+            |config| config.controller_port += 1,
+            |config| config.mixed_port += 1,
+            |config| config.dns_port += 1,
+            |config| config.tun_name = "renamed".into(),
+        ];
+        for edit in edits {
+            let mut draft = current.clone();
+            edit(&mut draft);
+            assert!(changes_bound_endpoints(&current, &draft));
+        }
+    }
+
     #[test]
     fn development_remaps_ports_and_tun_without_partial_state() {
         let mut mihomo = iran_split_config::MihomoConfig::default();
