@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{net::IpAddr, time::Duration};
 use tracing::{info, warn};
@@ -20,7 +20,7 @@ pub struct NetworkStatus {
     pub public_ip: Option<String>,
     pub country_code: Option<String>,
     pub city: Option<String>,
-    pub checked_at: DateTime<Utc>,
+    pub checked_at: Timestamp,
     pub detail: Option<String>,
 }
 
@@ -31,7 +31,7 @@ impl Default for NetworkStatus {
             public_ip: None,
             country_code: None,
             city: None,
-            checked_at: Utc::now(),
+            checked_at: Timestamp::now(),
             detail: Some("Checking internet connectivity".into()),
         }
     }
@@ -108,7 +108,7 @@ impl NetworkMonitor {
                         public_ip: None,
                         country_code: None,
                         city: None,
-                        checked_at: Utc::now(),
+                        checked_at: Timestamp::now(),
                         detail: Some(format!(
                             "Proxy-aware connectivity checks failed ({proxy_error}); direct checks failed ({direct_error})"
                         )),
@@ -160,7 +160,7 @@ impl NetworkMonitor {
             public_ip: Some(response.ip),
             country_code: None,
             city: None,
-            checked_at: Utc::now(),
+            checked_at: Timestamp::now(),
             detail: Some("Internet is reachable; country lookup is temporarily unavailable".into()),
         })
     }
@@ -192,7 +192,7 @@ fn status_from_country(response: CountryResponse) -> Result<NetworkStatus, Strin
         public_ip: Some(response.ip),
         country_code: Some(country),
         city: response.city.filter(|city| !city.trim().is_empty()),
-        checked_at: Utc::now(),
+        checked_at: Timestamp::now(),
         detail: Some("Internet is reachable".into()),
     })
 }

@@ -31,7 +31,7 @@ beforeEach(() => {
   pickProfileFile.mockResolvedValue("/tmp/office.ovpn");
   vi.mocked(desktop.clientBinaryInstalled).mockReset();
   vi.mocked(desktop.clientBinaryInstalled).mockResolvedValue(true);
-  vi.mocked(desktop.openUrl).mockClear();
+  vi.mocked(desktop.openUrl).mockReset().mockResolvedValue(undefined);
   const openvpn = createClientInstance(
     "openvpn",
     "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
@@ -49,6 +49,7 @@ beforeEach(() => {
     snapshot: baseSnapshot(),
     actionPending: false,
     boot: { platform: "linux" } as BootstrapResult,
+    toast: null,
     updateClient: vi.fn(),
     addClient: vi.fn(),
     deleteClient: vi.fn(),
@@ -363,6 +364,26 @@ describe("ClientRegistry profile picker", () => {
     expect(desktop.openUrl).toHaveBeenLastCalledWith(
       "https://openvpn.net/community-downloads/",
     );
+  });
+
+  it("reports a failed macOS OpenVPN download page handoff", async () => {
+    useAppStore.setState({ boot: { platform: "macos" } as BootstrapResult });
+    vi.mocked(desktop.openUrl).mockRejectedValueOnce("browser handoff failed");
+    render(<ClientRegistry />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Add client" }));
+    const row = screen.getByTestId("client-catalog-openvpn");
+    await userEvent.click(
+      within(row).getByRole("button", { name: "Download OpenVPN" }),
+    );
+
+    expect(desktop.openUrl).toHaveBeenCalledWith(
+      "https://formulae.brew.sh/formula/openvpn",
+    );
+    expect(useAppStore.getState().toast).toMatchObject({
+      text: "Could not open the download page.",
+      tone: "danger",
+    });
   });
 
   it("leaves the path unchanged when the picker is cancelled", async () => {

@@ -8,11 +8,11 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
 hex.workspace = true
 idna.workspace = true
 ipnet.workspace = true
 iran-split-config = { path = "../iran-split-config" }
+jiff.workspace = true
 psl.workspace = true
 reqwest.workspace = true
 serde.workspace = true

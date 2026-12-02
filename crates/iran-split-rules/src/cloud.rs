@@ -1,7 +1,7 @@
 #![allow(clippy::module_name_repetitions)]
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -247,7 +247,7 @@ pub struct CloudRuleSetStatus {
 pub struct CloudRulesStatus {
     pub domain_count: u64,
     pub ip_count: u64,
-    pub last_synced_at: Option<DateTime<Utc>>,
+    pub last_synced_at: Option<Timestamp>,
     pub source: String,
     pub snapshot_revision: Option<String>,
     pub sets: Vec<CloudRuleSetStatus>,
@@ -255,7 +255,7 @@ pub struct CloudRulesStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct SyncMeta {
-    last_synced_at: Option<DateTime<Utc>>,
+    last_synced_at: Option<Timestamp>,
     source: String,
     snapshot_revision: Option<String>,
     sets: Vec<CloudRuleSetStatus>,
@@ -362,7 +362,7 @@ impl CloudRuleStore {
         validate_manifest(&manifest)?;
         let (pending, sets) = self.download_manifest_generation(&manifest).await?;
         let meta = SyncMeta {
-            last_synced_at: Some(Utc::now()),
+            last_synced_at: Some(Timestamp::now()),
             source: BIFLOW_REPOSITORY.into(),
             snapshot_revision: Some(manifest.commit),
             sets,
@@ -563,7 +563,7 @@ fn status_from_meta(meta: &SyncMeta) -> Option<CloudRulesStatus> {
 
 fn summarize(
     sets: Vec<CloudRuleSetStatus>,
-    last_synced_at: Option<DateTime<Utc>>,
+    last_synced_at: Option<Timestamp>,
     source: &str,
     snapshot_revision: Option<String>,
 ) -> CloudRulesStatus {
@@ -864,6 +864,16 @@ mod tests {
         assert!(status.last_synced_at.is_some());
         assert!(cache.join("iran-domains.txt").is_file());
 
+        let meta_path = cache.join(META_FILE);
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta_path).expect("cache metadata")).expect("JSON");
+        assert!(meta["last_synced_at"]
+            .as_str()
+            .is_some_and(|timestamp| timestamp.ends_with('Z')));
+        let legacy_sync_time = "2026-02-03T04:05:06.123456+00:00";
+        meta["last_synced_at"] = legacy_sync_time.into();
+        fs::write(&meta_path, serde_json::to_vec(&meta).expect("JSON")).expect("legacy meta");
+
         let failing = CloudRuleStore::with_fetcher(
             directory.path().join("bundled"),
             cache.clone(),
@@ -873,6 +883,7 @@ mod tests {
         );
         assert!(failing.sync().await.is_err());
         let kept = failing.status().expect("status");
+        assert_eq!(kept.last_synced_at, Some(legacy_sync_time.parse().unwrap()));
         assert_eq!(kept.domain_count, 1_000);
         assert_eq!(kept.source, BIFLOW_REPOSITORY);
         assert_eq!(kept.snapshot_revision, Some(commit.clone()));

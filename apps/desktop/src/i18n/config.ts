@@ -168,6 +168,7 @@ const resources = {
       stopWithStack: "Stop with stack",
       downloadInstall: "Download & install",
       downloadOpenVpn: "Download OpenVPN",
+      downloadPageUnavailable: "Could not open the download page.",
       downloadWindscribeConfig: "Get Windscribe config",
       directTooltip:
         "Traffic leaves over your physical network with your real IP.",
@@ -591,6 +592,7 @@ const resources = {
       stopWithStack: "توقف همراه پشته",
       downloadInstall: "دانلود و نصب",
       downloadOpenVpn: "دانلود OpenVPN",
+      downloadPageUnavailable: "صفحهٔ دانلود باز نشد.",
       downloadWindscribeConfig: "دانلود کانفیگ Windscribe",
       directTooltip: "ترافیک با آی‌پی واقعی از شبکه فیزیکی خارج می‌شود.",
       clientDetails: "تنظیمات و میزبان‌های سنجاق‌شده",

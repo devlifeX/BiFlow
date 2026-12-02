@@ -1581,7 +1581,7 @@ mod tests {
                 outbound: Outbound::Direct,
                 list_id: None,
                 resolved_ips: vec![],
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 refreshed_at: None,
             }],
             lists: vec![],
@@ -1908,7 +1908,7 @@ mod tests {
             outbound,
             list_id: None,
             resolved_ips: vec![],
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             refreshed_at: None,
         }
     }
@@ -2063,7 +2063,7 @@ mod tests {
     fn domain_pins_emit_most_specific_first_across_outbounds() {
         let app = AppConfig::default();
         let id = app.clients[0].id;
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let pinned = RoutePinsDocument {
             revision: 1,
             pins: vec![
@@ -2127,7 +2127,7 @@ mod tests {
                 outbound: Outbound::client(id),
                 list_id: None,
                 resolved_ips: vec![],
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 refreshed_at: None,
             }],
             lists: vec![],
@@ -2272,7 +2272,7 @@ mod tests {
                     outbound: Outbound::client(windscribe_id),
                     list_id: None,
                     resolved_ips: vec![],
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     refreshed_at: None,
                 },
             ],
