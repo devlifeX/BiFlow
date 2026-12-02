@@ -1514,18 +1514,28 @@ mod tests {
 
     #[test]
     fn existing_binaries_in_data_dir_hide_install() {
-        let dir = std::env::temp_dir().join(format!("biflow-deps-{}", std::process::id()));
-        let apps = dir.join("apps");
-        let bin = dir.join("bin");
-        fs::create_dir_all(&apps).expect("apps");
-        fs::create_dir_all(&bin).expect("bin");
-        fs::write(apps.join("Hiddify.AppImage"), b"elf").expect("hiddify");
-        fs::write(mihomo_install_path(&dir), b"elf").expect("mihomo");
-        let status = dependency_status(&dir);
-        fs::remove_dir_all(&dir).expect("cleanup dependency fixture");
-        assert!(status
+        let directory = tempfile::tempdir().expect("dependency fixture");
+        let data = directory.path();
+        let hiddify = data.join(match std::env::consts::OS {
+            "macos" => "apps/Hiddify.app/Contents/MacOS/Hiddify",
+            "windows" => "apps/Hiddify/Hiddify.exe",
+            _ => "apps/Hiddify.AppImage",
+        });
+        let mihomo = mihomo_install_path(data);
+        fs::create_dir_all(hiddify.parent().expect("Hiddify directory")).expect("apps");
+        fs::create_dir_all(mihomo.parent().expect("Mihomo directory")).expect("bin");
+        fs::write(&hiddify, b"fixture").expect("hiddify");
+        fs::write(mihomo, b"fixture").expect("mihomo");
+        let status = dependency_status(data);
+        let hiddify_status = status
             .iter()
-            .any(|item| item.id == "hiddify" && item.installed));
+            .find(|item| item.id == "hiddify")
+            .expect("Hiddify status");
+        assert!(hiddify_status.installed);
+        assert_eq!(
+            hiddify_status.path.as_deref().map(Path::new),
+            Some(hiddify.as_path())
+        );
         assert!(status
             .iter()
             .any(|item| item.id == "mihomo" && item.installed));
