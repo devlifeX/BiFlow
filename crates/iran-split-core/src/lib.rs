@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use iran_split_config::{ClientId, PresetId};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -59,7 +59,7 @@ pub enum ComponentPhase {
 pub struct ComponentStatus {
     pub phase: ComponentPhase,
     pub message: Option<String>,
-    pub since: DateTime<Utc>,
+    pub since: Timestamp,
 }
 
 impl ComponentStatus {
@@ -68,7 +68,7 @@ impl ComponentStatus {
         Self {
             phase,
             message,
-            since: Utc::now(),
+            since: Timestamp::now(),
         }
     }
 }
@@ -87,7 +87,7 @@ pub struct ProviderSummary {
     pub ready: u32,
     pub total: u32,
     pub rules_loaded: u64,
-    pub last_refresh: Option<DateTime<Utc>>,
+    pub last_refresh: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -286,7 +286,7 @@ pub struct StackSnapshot {
     pub live_route: LiveRoute,
     pub backend: BackendKind,
     pub last_error: Option<AppError>,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 impl Default for StackSnapshot {
@@ -309,7 +309,7 @@ impl Default for StackSnapshot {
             live_route: LiveRoute::unknown(),
             backend: BackendKind::default(),
             last_error: None,
-            updated_at: Utc::now(),
+            updated_at: Timestamp::now(),
         }
     }
 }
@@ -2314,7 +2314,7 @@ impl<B: PlatformBackend> Engine<B> {
         let mut snapshot = self.snapshots.borrow().clone();
         update(&mut snapshot);
         snapshot.revision = snapshot.revision.saturating_add(1);
-        snapshot.updated_at = Utc::now();
+        snapshot.updated_at = Timestamp::now();
         self.snapshots.send_replace(snapshot);
     }
 
@@ -2626,7 +2626,7 @@ mod tests {
                         ready: 1,
                         total: 1,
                         rules_loaded: 100,
-                        last_refresh: Some(Utc::now()),
+                        last_refresh: Some(Timestamp::now()),
                     }
                 } else {
                     ProviderSummary::default()
@@ -2810,7 +2810,7 @@ mod tests {
                     ready: u32::from(!fail),
                     total: 1,
                     rules_loaded: 100,
-                    last_refresh: Some(Utc::now()),
+                    last_refresh: Some(Timestamp::now()),
                 },
                 exit_ip: (!egress_missing).then(|| "203.0.113.10".into()),
             })
@@ -3522,12 +3522,14 @@ mod tests {
     fn snapshot_contract_serializes_in_snake_case() {
         let snapshot = StackSnapshot {
             phase: StackPhase::CheckingReadiness,
+            updated_at: "2026-01-02T03:04:05.123456Z".parse().unwrap(),
             ..StackSnapshot::default()
         };
         let value = serde_json::to_value(snapshot).expect("serialize");
         assert_eq!(value["phase"], "checking_readiness");
         assert_eq!(value["busy"], serde_json::Value::Null);
         assert_eq!(value["operation_stage"], serde_json::Value::Null);
+        assert_eq!(value["updated_at"], "2026-01-02T03:04:05.123456Z");
     }
 
     async fn collect_stages_until(

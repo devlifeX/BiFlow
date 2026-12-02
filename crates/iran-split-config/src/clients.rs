@@ -216,7 +216,7 @@ const OPENVPN_SPEC: PresetSpec = PresetSpec {
     downloads: PresetDownloads {
         linux: "https://openvpn.net/community-downloads/",
         windows: "https://openvpn.net/community-downloads/",
-        macos: "https://openvpn.net/community-downloads/",
+        macos: "https://formulae.brew.sh/formula/openvpn",
     },
 };
 
@@ -248,7 +248,7 @@ const HAPP_SPEC: PresetSpec = PresetSpec {
     downloads: PresetDownloads {
         linux: "https://www.happ.su/main/download",
         windows: "https://www.happ.su/main/download",
-        macos: "https://www.happ.su/main/download",
+        macos: "https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.macOS.universal.dmg",
     },
 };
 

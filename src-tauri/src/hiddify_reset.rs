@@ -8,7 +8,7 @@
 
 use super::deps::{first_existing, hiddify_candidates};
 use super::services;
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Serialize;
 use std::{
     collections::HashSet,
@@ -66,11 +66,10 @@ pub async fn fresh_start(app: &AppHandle) -> Result<FreshStartReport, String> {
     // existing window, so the running instance has to go first.
     let stopped = stop_hiddify(&executable).await;
 
-    let backup_dir = services
-        .paths
-        .data
-        .join("backups")
-        .join(format!("hiddify-{}", Utc::now().format("%Y%m%d-%H%M%S")));
+    let backup_dir = services.paths.data.join("backups").join(format!(
+        "hiddify-{}",
+        Timestamp::now().strftime("%Y%m%d-%H%M%S")
+    ));
     let entries = plan_cleared_entries(&data_dir);
     if !entries.is_empty() {
         fs::create_dir_all(&backup_dir)

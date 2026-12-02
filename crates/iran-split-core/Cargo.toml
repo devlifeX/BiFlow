@@ -8,8 +8,8 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
 iran-split-config = { path = "../iran-split-config" }
+jiff.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

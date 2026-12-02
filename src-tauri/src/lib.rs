@@ -21,7 +21,6 @@ mod tray;
 mod version;
 mod window_state;
 
-use chrono::Utc;
 #[cfg(target_os = "windows")]
 use iran_split_clients::{process_bypass_union, DriverPlatform};
 use iran_split_config::{
@@ -2042,16 +2041,19 @@ fn openvpn_binary_installed() -> bool {
     })
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri deserializes command strings into owned values"
-)]
 #[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    diagnostics::trace_sync("dependencies", "tauri_command", "open_external_url", || {
-        info!("opening an allowlisted external URL without logging its value");
-        deps::open_allowlisted_url(&url).map_err(|error| error.to_string())
-    })
+async fn open_external_url(url: String) -> Result<(), String> {
+    diagnostics::trace_action(
+        "dependencies",
+        "tauri_command",
+        "open_external_url",
+        async move {
+            deps::open_allowlisted_url(&url)
+                .await
+                .map_err(|error| error.to_string())
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2275,7 +2277,7 @@ async fn test_route(target: String, app: AppHandle) -> Result<RouteTestResult, S
             reason: format!("{:?}", decision.reason).to_lowercase(),
             matched_rule: decision.matched_rule,
             reachable: None,
-            tested_at: Utc::now().to_rfc3339(),
+            tested_at: diagnostics::utc_now_rfc3339(),
         })
     })
     .await
@@ -2290,7 +2292,7 @@ async fn run_full_diagnostics(app: AppHandle) -> Result<DiagnosticsReport, Strin
         async move {
             let services = services(&app)?;
             let operation_id = Uuid::new_v4();
-            let started = Utc::now().to_rfc3339();
+            let started = diagnostics::utc_now_rfc3339();
             let helper = services.backend.helper_status().await;
             let snapshot = services.engine.snapshot();
             let config = services
@@ -2385,7 +2387,7 @@ fn diagnostic_step(
         status: if passed { "passed" } else { "warning" }.into(),
         detail,
         started_at: Some(started.into()),
-        finished_at: Some(Utc::now().to_rfc3339()),
+        finished_at: Some(diagnostics::utc_now_rfc3339()),
     }
 }
 

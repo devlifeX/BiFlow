@@ -179,6 +179,7 @@ pub struct EnvironmentReport {
     pub apps: AppsInfo,
     pub clock: ClockInfo,
     pub install: InstallInfo,
+    pub external_url_opener_available: Option<bool>,
     pub findings: Vec<String>,
     pub collection_errors: Vec<String>,
 }
@@ -479,7 +480,7 @@ fn emit(trigger: &str, report: &EnvironmentReport, cached: bool) {
 async fn collect(context: CollectContext) -> EnvironmentReport {
     let started = Instant::now();
     let mut report = EnvironmentReport {
-        collected_at: chrono::Utc::now().to_rfc3339(),
+        collected_at: crate::diagnostics::utc_now_rfc3339(),
         system: SystemInfo {
             os: std::env::consts::OS,
             architecture: std::env::consts::ARCH,
@@ -574,6 +575,7 @@ async fn collect(context: CollectContext) -> EnvironmentReport {
         report.taskbar_adapter = Some(crate::taskbar::adapter_state());
         report.taskbar_speed = Some(crate::taskbar::panel_state());
     }
+    report.external_url_opener_available = Some(crate::deps::external_url_opener_available());
     report.findings = findings(&report, context.config.as_ref());
     report.collection_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     report
@@ -1227,6 +1229,9 @@ fn findings(report: &EnvironmentReport, config: Option<&AppConfig>) -> Vec<Strin
         })
         .unwrap_or_default();
     let mut findings = Vec::new();
+    if report.external_url_opener_available == Some(false) {
+        findings.push("external_url_opener_missing".into());
+    }
     if let Some(config) = config {
         client_findings(report, config, &mut findings);
         if config.behavior.show_taskbar_speed
@@ -1714,6 +1719,22 @@ async fn collect_platform(_report: &mut EnvironmentReport, _tun_name: &str) -> P
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_external_url_opener_is_a_finding_without_vpn_configuration() {
+        for available in [None, Some(true), Some(false)] {
+            let report = EnvironmentReport {
+                external_url_opener_available: available,
+                ..EnvironmentReport::default()
+            };
+            assert_eq!(
+                findings(&report, None)
+                    .iter()
+                    .any(|finding| finding == "external_url_opener_missing"),
+                available == Some(false),
+            );
+        }
+    }
+
     #[test]
     fn inactive_dns_evidence_is_not_mistaken_for_an_active_tunnel_failure() {
         let mut report = EnvironmentReport {

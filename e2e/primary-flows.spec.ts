@@ -599,6 +599,57 @@ test.describe("primary BiFlow flows", () => {
     await expect(config.locator("textarea, input")).toHaveCount(0);
   });
 
+  test("opens the macOS OpenVPN and Happ downloads from Clients", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, "platform", { value: "MacIntel" });
+    });
+    await openFresh(page);
+    await page.evaluate(async () => {
+      // Intercept the mock desktop handoff without opening a real browser tab.
+      const modulePath = "/src/api/desktop.ts";
+      const { desktop } = await import(modulePath);
+      desktop.openUrl = async (url: string) => {
+        sessionStorage.setItem("client-download-test-url", url);
+      };
+    });
+    await goTo(page, "Clients");
+    await page.getByRole("button", { name: "Add client" }).click();
+    const row = page.getByTestId("client-catalog-openvpn");
+    const url = "https://formulae.brew.sh/formula/openvpn";
+    const openedUrl = () =>
+      page.evaluate(() => sessionStorage.getItem("client-download-test-url"));
+    await row.getByRole("button", { name: "Download OpenVPN" }).click();
+    await expect.poll(openedUrl).toBe(url);
+
+    await row.getByRole("button", { name: /^OpenVPN/ }).click();
+    const card = page.getByTestId("client-card-openvpn");
+    await expect(
+      card.getByText("OpenVPN is not installed on this system."),
+    ).toBeVisible();
+    await page.evaluate(() =>
+      sessionStorage.removeItem("client-download-test-url"),
+    );
+    await card.getByRole("button", { name: "Download OpenVPN" }).click();
+    await expect.poll(openedUrl).toBe(url);
+
+    await page.getByRole("button", { name: "Add client" }).click();
+    const happRow = page.getByTestId("client-catalog-happ");
+    const happUrl =
+      "https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.macOS.universal.dmg";
+    await happRow.getByRole("button", { name: "Download & install" }).click();
+    await expect.poll(openedUrl).toBe(happUrl);
+    await happRow.getByRole("button", { name: /^Happ/ }).click();
+    const happCard = page.getByTestId("client-card-happ");
+    await happCard.getByText("Settings & pinned hosts").click();
+    await page.evaluate(() =>
+      sessionStorage.removeItem("client-download-test-url"),
+    );
+    await happCard.getByRole("button", { name: "Download & install" }).click();
+    await expect.poll(openedUrl).toBe(happUrl);
+  });
+
   test("picks a config file for OpenVPN and Windscribe", async ({ page }) => {
     await openFresh(page);
     await goTo(page, "Clients");

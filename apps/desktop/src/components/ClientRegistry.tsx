@@ -858,10 +858,15 @@ function DownloadLinkButton({
   labelKey: PresetDownloadLink["labelKey"];
 }) {
   const { t } = useTranslation();
+  const showToast = useAppStore((state) => state.showToast);
   return (
     <button
       type="button"
-      onClick={() => void desktop.openUrl(downloadUrlFor(spec, platform))}
+      onClick={() => {
+        void desktop.openUrl(downloadUrlFor(spec, platform)).catch(() => {
+          showToast(t("downloadPageUnavailable"), "danger");
+        });
+      }}
       className="inline-flex items-center gap-1 self-start text-xs font-semibold text-brand underline"
     >
       <Download size={12} aria-hidden />

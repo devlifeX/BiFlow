@@ -42,6 +42,8 @@ pub enum DepsError {
     Integrity(String),
     #[error("installation failed: {0}")]
     Install(String),
+    #[error("could not open external link: {0}")]
+    OpenLink(String),
     #[error("unknown dependency: {0}")]
     Unknown(String),
 }
@@ -800,20 +802,57 @@ fn is_zip(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && bytes[0] == b'P' && bytes[1] == b'K'
 }
 
-pub fn open_allowlisted_url(url: &str) -> Result<(), DepsError> {
+fn external_url_opener(platform: &str) -> (&'static str, &'static [&'static str]) {
+    match platform {
+        "macos" => ("/usr/bin/open", &[]),
+        "windows" => ("cmd.exe", &["/C", "start", ""]),
+        _ => ("xdg-open", &[]),
+    }
+}
+
+pub(super) fn external_url_opener_available() -> bool {
+    let (program, _) = external_url_opener(std::env::consts::OS);
+    if Path::new(program).is_absolute() {
+        Path::new(program).is_file()
+    } else {
+        !lookup_on_path(&[program]).is_empty()
+    }
+}
+
+fn external_url_command(url: &str, platform: &str) -> Result<tokio::process::Command, DepsError> {
     if !open_url_allowed(url) {
         return Err(DepsError::Fetch("URL is not allowlisted".into()));
     }
-    let result = if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
+    let (program, args) = external_url_opener(platform);
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    Ok(command)
+}
+
+pub async fn open_allowlisted_url(url: &str) -> Result<(), DepsError> {
+    let mut command = external_url_command(url, std::env::consts::OS)?;
+    if cfg!(target_os = "macos") {
+        // Launch Services returns once it hands off the URL to the browser.
+        // Await it for failure feedback without blocking the Tauri thread.
+        let status =
+            tokio::time::timeout(Duration::from_secs(5), command.kill_on_drop(true).status())
+                .await
+                .map_err(|_| DepsError::OpenLink("browser handoff timed out".into()))?
+                .map_err(|error| DepsError::OpenLink(error.kind().to_string()))?;
+        if !status.success() {
+            return Err(DepsError::OpenLink(status.to_string()));
+        }
     } else {
-        std::process::Command::new("xdg-open").arg(url).spawn()
-    };
-    result
-        .map(|_| ())
-        .map_err(|error| DepsError::Install(error.to_string()))
+        command
+            .spawn()
+            .map_err(|error| DepsError::OpenLink(error.kind().to_string()))?;
+    }
+    Ok(())
 }
 
 fn open_url_allowed(url: &str) -> bool {
@@ -874,6 +913,39 @@ mod tests {
             "https://github.com/devlifeX/BiFlow/releases/latest"
         ));
         assert!(!open_url_allowed("https://github.com/example/not-biflow"));
+    }
+
+    #[test]
+    fn opens_the_platform_openvpn_download_with_the_native_launcher() {
+        let downloads = iran_split_config::PresetId::Openvpn.spec().downloads;
+        assert_eq!(downloads.macos, "https://formulae.brew.sh/formula/openvpn");
+        for (platform, program, args) in [
+            ("macos", "/usr/bin/open", vec![downloads.macos]),
+            ("linux", "xdg-open", vec![downloads.linux]),
+            (
+                "windows",
+                "cmd.exe",
+                vec!["/C", "start", "", downloads.windows],
+            ),
+        ] {
+            let url = args.last().expect("download URL");
+            let command = external_url_command(url, platform).expect("catalog URL is allowed");
+            assert_eq!(command.as_std().get_program(), program);
+            assert!(command.as_std().get_args().eq(args));
+            assert!(external_url_command("https://example.com/openvpn", platform).is_err());
+        }
+    }
+
+    #[test]
+    fn macos_happ_download_opens_the_publishers_universal_dmg() {
+        let url = "https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.macOS.universal.dmg";
+        assert_eq!(
+            iran_split_config::PresetId::Happ.spec().downloads.macos,
+            url
+        );
+        let command = external_url_command(url, "macos").expect("Happ DMG is allowlisted");
+        assert_eq!(command.as_std().get_program(), "/usr/bin/open");
+        assert!(command.as_std().get_args().eq([url]));
     }
 
     #[test]

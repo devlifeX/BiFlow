@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
 hex.workspace = true
 iran-split-clients = { path = "../iran-split-clients" }
 iran-split-config = { path = "../iran-split-config" }
@@ -16,6 +15,7 @@ iran-split-core = { path = "../iran-split-core" }
 iran-split-ipc = { path = "../iran-split-ipc" }
 iran-split-mihomo = { path = "../iran-split-mihomo" }
 iran-split-rules = { path = "../iran-split-rules" }
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -235,7 +235,7 @@ impl PlatformBackend for DemoBackend {
                 ready: 3,
                 total: 3,
                 rules_loaded: 100,
-                last_refresh: Some(chrono::Utc::now()),
+                last_refresh: Some(jiff::Timestamp::now()),
             },
             exit_ip: Some("203.0.113.42".into()),
         })
