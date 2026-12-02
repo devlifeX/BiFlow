@@ -503,31 +503,13 @@ async fn collect(context: CollectContext) -> EnvironmentReport {
     let openvpn = apps::openvpn_candidates()
         .into_iter()
         .find(|path| path.exists());
-    let (mihomo, openvpn_binary, hiddify_binary, clock) = tokio::join!(
+    let (mihomo, openvpn_binary, clock) = tokio::join!(
         apps::binary_info(context.mihomo_path.as_deref(), "-v", data_dir),
         apps::binary_info(openvpn.as_deref(), "--version", data_dir),
-        async {
-            // Hiddify is a GUI; running it with `--version` would open a
-            // window, so only its location is reported.
-            context
-                .hiddify_executable
-                .as_deref()
-                .map(|path| apps::BinaryInfo {
-                    found: true,
-                    location: apps::path_location(path, data_dir),
-                    version: None,
-                })
-        },
         apps::clock_info(),
     );
-    let mut hiddify = apps::hiddify_info(context.hiddify_data_dir.as_deref());
-    hiddify.executable = Some(hiddify_binary.unwrap_or(apps::BinaryInfo {
-        found: false,
-        location: "missing",
-        version: None,
-    }));
     report.apps = AppsInfo {
-        hiddify: Some(hiddify),
+        hiddify: Some(apps::installed_hiddify(&context)),
         mihomo: Some(mihomo),
         openvpn: Some(openvpn_binary),
         side_tunnels: apps::side_tunnel_profiles(context.config.as_ref(), data_dir),

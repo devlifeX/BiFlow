@@ -214,8 +214,8 @@ const OPENVPN_SPEC: PresetSpec = PresetSpec {
     install_hint:
         "Install OpenVPN and choose a .ovpn profile. BiFlow never lets it take the default route.",
     downloads: PresetDownloads {
-        linux: "https://openvpn.net/community-downloads/",
-        windows: "https://openvpn.net/community-downloads/",
+        linux: "https://openvpn.net/community-docs/installing-openvpn/",
+        windows: "https://openvpn.net/community/",
         macos: "https://formulae.brew.sh/formula/openvpn",
     },
 };
@@ -246,8 +246,8 @@ const HAPP_SPEC: PresetSpec = PresetSpec {
     macos_bypass: &["Happ", "*Happ*", "sing-box", "xray", "v2ray"],
     install_hint: "Run Happ and expose a local SOCKS or mixed port (default 10808).",
     downloads: PresetDownloads {
-        linux: "https://www.happ.su/main/download",
-        windows: "https://www.happ.su/main/download",
+        linux: "https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.linux.x64.deb",
+        windows: "https://github.com/Happ-proxy/happ-desktop/releases/latest/download/setup-Happ.x64.exe",
         macos: "https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.macOS.universal.dmg",
     },
 };
