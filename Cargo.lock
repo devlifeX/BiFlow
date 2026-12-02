@@ -2044,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-cli"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-clients"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "async-trait",
  "ipnet",
@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-config"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "hex",
  "rand 0.9.5",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-core"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "async-trait",
  "iran-split-config",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-desktop"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "dirs 6.0.0",
  "flate2",
@@ -2151,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-helper"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "clap",
  "hex",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-helper-winacl"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "tokio",
  "windows",
@@ -2184,7 +2184,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-ipc"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "bytes",
  "serde",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-mihomo"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "futures-util",
  "hex",
@@ -2219,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-netstats"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -2228,7 +2228,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-platform-linux"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-platform-macos"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -2276,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-platform-win"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "async-trait",
  "iran-split-clients",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-rules"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -2321,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "iran-split-taskbar"
-version = "6.3.0"
+version = "6.3.1"
 dependencies = [
  "iran-split-config",
  "objc2",

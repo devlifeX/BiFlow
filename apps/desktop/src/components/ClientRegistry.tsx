@@ -417,17 +417,25 @@ function ClientCard({
   // Side tunnels need a system binary the app cannot ship; surface a
   // per-platform download link when it is missing.
   const [binaryInstalled, setBinaryInstalled] = useState<boolean | null>(null);
+  const macosSideTunnel =
+    platform === "macos" && client.config.kind === "owned_side_tunnel";
   useEffect(() => {
     if (client.config.kind !== "owned_side_tunnel") return;
-    let cancelled = false;
-    desktop
-      .clientBinaryInstalled(client.preset)
-      .then((installed) => {
-        if (!cancelled) setBinaryInstalled(installed);
-      })
-      .catch(() => undefined);
+    let latestCheck = 0;
+    function checkInstallation() {
+      const check = ++latestCheck;
+      void desktop
+        .clientBinaryInstalled(client.preset)
+        .then((installed) => {
+          if (check === latestCheck) setBinaryInstalled(installed);
+        })
+        .catch(() => undefined);
+    }
+    checkInstallation();
+    window.addEventListener("focus", checkInstallation);
     return () => {
-      cancelled = true;
+      latestCheck += 1;
+      window.removeEventListener("focus", checkInstallation);
     };
   }, [client.preset, client.config.kind]);
 
@@ -496,14 +504,29 @@ function ClientCard({
         ) : null}
       </p>
 
-      {binaryInstalled === false ? (
-        <p className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs">
-          {t("binaryMissing")}
-          <DownloadLinkButton
-            spec={runtimeBinarySpec(spec.id) ?? spec}
-            platform={platform}
-            labelKey="downloadOpenVpn"
-          />
+      {binaryInstalled === false || macosSideTunnel ? (
+        <p
+          className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs"
+          role="status"
+        >
+          {binaryInstalled === false ? (
+            <span>
+              {t(macosSideTunnel ? "openvpnCliMissing" : "binaryMissing")}
+            </span>
+          ) : null}
+          {macosSideTunnel && binaryInstalled === true ? (
+            <span>{t("openvpnCliInstalled")}</span>
+          ) : null}
+          {macosSideTunnel ? (
+            <span>{t("macosSideTunnelUnavailable")}</span>
+          ) : null}
+          {binaryInstalled === false ? (
+            <DownloadLinkButton
+              spec={runtimeBinarySpec(spec.id) ?? spec}
+              platform={platform}
+              labelKey="downloadOpenVpn"
+            />
+          ) : null}
         </p>
       ) : null}
 

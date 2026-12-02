@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { desktop } from "../api/desktop";
@@ -365,6 +365,31 @@ describe("ClientRegistry profile picker", () => {
     expect(desktop.openUrl).toHaveBeenLastCalledWith(
       "https://openvpn.net/community-docs/installing-openvpn/",
     );
+  });
+
+  it("refreshes OpenVPN installation on focus and explains the macOS tunnel limitation", async () => {
+    useAppStore.setState({ boot: { platform: "macos" } as BootstrapResult });
+    vi.mocked(desktop.clientBinaryInstalled).mockResolvedValue(false);
+    render(<ClientRegistry />);
+
+    const card = within(screen.getByTestId("client-card-openvpn"));
+    const windscribe = within(screen.getByTestId("client-card-windscribe"));
+    expect(await card.findByText("OpenVPN CLI was not found.")).toBeVisible();
+    expect(
+      await windscribe.findByText("OpenVPN CLI was not found."),
+    ).toBeVisible();
+
+    vi.mocked(desktop.clientBinaryInstalled).mockResolvedValue(true);
+    fireEvent.focus(window);
+
+    expect(await card.findByText("OpenVPN CLI is installed.")).toBeVisible();
+    expect(
+      await windscribe.findByText("OpenVPN CLI is installed."),
+    ).toBeVisible();
+    expect(
+      card.getByText("BiFlow side tunnels are unavailable on macOS."),
+    ).toBeVisible();
+    expect(card.queryByText("OpenVPN CLI was not found.")).toBeNull();
   });
 
   it.each([

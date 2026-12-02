@@ -501,9 +501,7 @@ async fn collect(context: CollectContext) -> EnvironmentReport {
     report.runtime = apps::runtime_info(context.stack.as_ref(), context.helper.as_ref());
     report.install = apps::install_info(context.install_kind);
     let data_dir = context.data_dir.as_deref();
-    let openvpn = apps::openvpn_candidates()
-        .into_iter()
-        .find(|path| path.exists());
+    let openvpn = crate::deps::known_openvpn_binary();
     let (mihomo, openvpn_binary, clock) = tokio::join!(
         apps::binary_info(context.mihomo_path.as_deref(), "-v", data_dir),
         apps::binary_info(openvpn.as_deref(), "--version", data_dir),

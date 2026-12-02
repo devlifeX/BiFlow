@@ -2050,40 +2050,29 @@ fn client_binary_installed(preset: String) -> Result<bool, String> {
             Ok(match spec.kind {
                 // Side tunnels need the system OpenVPN binary the app
                 // cannot ship; local proxies are probed at Connect instead.
-                iran_split_config::EgressKind::OwnedSideTunnel => openvpn_binary_installed(),
+                iran_split_config::EgressKind::OwnedSideTunnel => {
+                    let installed = deps::openvpn_binary_installed();
+                    info!(
+                        event = "dependency.openvpn_detection",
+                        section = "dependencies",
+                        initiator = "tauri_command",
+                        cause = if installed {
+                            "cli_found"
+                        } else {
+                            "cli_missing"
+                        },
+                        trace_route = "tauri_command->dependencies->client_binary_installed",
+                        preset = spec.id,
+                        installed,
+                        "OpenVPN CLI installation checked"
+                    );
+                    installed
+                }
                 iran_split_config::EgressKind::LocalProxy => true,
                 iran_split_config::EgressKind::Unsupported => false,
             })
         },
     )
-}
-
-fn openvpn_binary_installed() -> bool {
-    // Kept in step with `candidate_binaries` in the helper's openvpn module.
-    let fixed: &[&str] = if cfg!(windows) {
-        &[
-            r"C:\Program Files\OpenVPN\bin\openvpn.exe",
-            r"C:\Program Files (x86)\OpenVPN\bin\openvpn.exe",
-        ]
-    } else {
-        &[
-            "/usr/sbin/openvpn",
-            "/usr/bin/openvpn",
-            "/sbin/openvpn",
-            "/bin/openvpn",
-        ]
-    };
-    if fixed.iter().any(|path| Path::new(path).is_file()) {
-        return true;
-    }
-    let name = if cfg!(windows) {
-        "openvpn.exe"
-    } else {
-        "openvpn"
-    };
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|directory| directory.join(name).is_file())
-    })
 }
 
 #[tauri::command]

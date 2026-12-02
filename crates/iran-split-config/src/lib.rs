@@ -1062,8 +1062,12 @@ mod tests {
         let path = directory.path().join("config.toml");
         let store = store(&path);
         let mut config = store.load_or_create().expect("create");
-        config.behavior.show_taskbar_speed = !config.behavior.show_taskbar_speed;
-        let saved = store.save(config, 0).expect("save");
+        let show_taskbar_speed = !config.behavior.show_taskbar_speed;
+        config.behavior.show_taskbar_speed = show_taskbar_speed;
+        store.save(config, 0).expect("save");
+        let expected = store.load().expect("read saved settings for this platform");
+        assert_eq!(expected.revision, 1);
+        assert_eq!(expected.behavior.show_taskbar_speed, show_taskbar_speed);
         for (broken, cause) in [
             (b"password = \"secret".as_slice(), "not_valid_toml"),
             (b"\xff\xfe\x00".as_slice(), "not_text"),
@@ -1074,12 +1078,15 @@ mod tests {
             let recovery = recovery.expect("recovered");
             assert_eq!(recovery.cause, cause);
             assert_eq!(recovery.source, RecoveredFrom::LastSaved);
-            assert_eq!(loaded, saved);
+            assert!(loaded == expected, "recovery must match an ordinary load");
             assert_eq!(
                 fs::read(path.with_extension("toml.corrupt")).expect("kept"),
                 broken
             );
-            assert_eq!(store.load().expect("load"), saved);
+            assert!(
+                store.load().expect("load") == expected,
+                "the next load must retain the recovered settings"
+            );
         }
     }
 

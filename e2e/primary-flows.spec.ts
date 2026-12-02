@@ -645,13 +645,30 @@ test.describe("primary BiFlow flows", () => {
       await row.getByRole("button", { name: /^OpenVPN/ }).click();
       const card = page.getByTestId("client-card-openvpn");
       await expect(
-        card.getByText("OpenVPN is not installed on this system."),
+        card.getByText(
+          platform === "macOS"
+            ? "OpenVPN CLI was not found."
+            : "OpenVPN is not installed on this system.",
+        ),
       ).toBeVisible();
       await page.evaluate(() =>
         sessionStorage.removeItem("client-download-test-url"),
       );
       await card.getByRole("button", { name: "Download OpenVPN" }).click();
       await expect.poll(openedUrl).toBe(url);
+      if (platform === "macOS") {
+        await page.evaluate(() => {
+          sessionStorage.setItem("biflow-mock-openvpn-installed", "1");
+          window.dispatchEvent(new Event("focus"));
+        });
+        await expect(card.getByText("OpenVPN CLI is installed.")).toBeVisible();
+        await expect(
+          card.getByText("BiFlow side tunnels are unavailable on macOS."),
+        ).toBeVisible();
+        await expect(card.getByText("OpenVPN CLI was not found.")).toHaveCount(
+          0,
+        );
+      }
 
       await page.getByRole("button", { name: "Add client" }).click();
       const happRow = page.getByTestId("client-catalog-happ");

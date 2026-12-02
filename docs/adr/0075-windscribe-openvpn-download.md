@@ -21,6 +21,11 @@ already had a profile still had no in-app path to OpenVPN.
   instructions. On Windows it opens the official Community installer page.
 - The amber "OpenVPN is not installed" banner always opens the OpenVPN
   page, including on a Windscribe card.
+- The desktop and environment snapshot check the standard Homebrew CLI paths
+  for Apple Silicon and Intel Macs independently of the app's launch PATH.
+  Client cards refresh installation status when the window regains focus.
+  On macOS the card and environment findings describe side-tunnel support
+  separately from CLI presence. Homebrew discovery belongs to the desktop.
 - The URL allowlist stays derived from the preset table; Windscribe reuses
   the OpenVPN row so it cannot drift.
 - Use `/usr/bin/open` on macOS, `xdg-open` on Linux, and the Windows shell
