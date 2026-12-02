@@ -96,6 +96,9 @@ If a required command fails or emits a warning from project code, fix it in the 
 - Never print files from the side-tunnel data folder while diagnosing. They can
   hold VPN credentials; list names and sizes only. `NamedTempFile` is not
   deleted by a crash, so clear leftovers at startup.
+- A runtime `cfg!(target_os = "macos")` branch changes what shared tests see on
+  a Mac while Linux and Windows stay green. Give each platform list its own
+  function and test that function by name on every host.
 - `cfg(unix)` constants used by a shared type are dead code in the Windows
   library build. Run `cargo xwin clippy` after changing the helper.
 

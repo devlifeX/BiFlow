@@ -113,6 +113,11 @@ pub fn hiddify_candidates(data: &Path) -> Vec<PathBuf> {
     if cfg!(target_os = "macos") {
         return macos_hiddify_candidates(data, dirs::home_dir().as_deref());
     }
+    linux_windows_hiddify_candidates(data)
+}
+
+/// Kept separate so every host can test it; macOS never uses this list.
+fn linux_windows_hiddify_candidates(data: &Path) -> Vec<PathBuf> {
     let mut candidates = vec![
         data.join("bin").join("hiddify"),
         data.join("bin").join("hiddify-app"),
@@ -1176,7 +1181,7 @@ mod tests {
         let installed = install_hiddify_portable(&bytes, &apps).unwrap();
         assert_eq!(installed, destination.join("Hiddify.exe"));
         assert_eq!(
-            first_existing(&hiddify_candidates(root.path())),
+            first_existing(&linux_windows_hiddify_candidates(root.path())),
             Some(installed.clone())
         );
         assert!(destination.join("data").join("icudtl.dat").is_file());
@@ -1401,7 +1406,7 @@ mod tests {
     #[test]
     fn linux_install_paths_are_under_user_data() {
         let data = PathBuf::from("/tmp/biflow-user");
-        let hiddify = hiddify_candidates(&data);
+        let hiddify = linux_windows_hiddify_candidates(&data);
         assert!(hiddify.iter().any(|path| path.ends_with("Hiddify.AppImage")
             && path.parent().is_some_and(|parent| parent.ends_with("apps"))));
         assert_eq!(mihomo_candidates(&data)[0], mihomo_install_path(&data));
