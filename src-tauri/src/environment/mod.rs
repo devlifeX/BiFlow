@@ -180,6 +180,7 @@ pub struct EnvironmentReport {
     pub clock: ClockInfo,
     pub install: InstallInfo,
     pub external_url_opener_available: Option<bool>,
+    pub settings_recovered: Option<&'static str>,
     pub findings: Vec<String>,
     pub collection_errors: Vec<String>,
 }
@@ -557,6 +558,7 @@ async fn collect(context: CollectContext) -> EnvironmentReport {
         report.taskbar_adapter = Some(crate::taskbar::adapter_state());
         report.taskbar_speed = Some(crate::taskbar::panel_state());
     }
+    report.settings_recovered = crate::settings_recovered();
     report.external_url_opener_available = Some(crate::deps::external_url_opener_available());
     report.findings = findings(&report, context.config.as_ref());
     report.collection_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1211,6 +1213,9 @@ fn findings(report: &EnvironmentReport, config: Option<&AppConfig>) -> Vec<Strin
         })
         .unwrap_or_default();
     let mut findings = Vec::new();
+    if let Some(source) = report.settings_recovered {
+        findings.push(format!("settings_recovered:{source}"));
+    }
     if report.external_url_opener_available == Some(false) {
         findings.push("external_url_opener_missing".into());
     }
@@ -1702,6 +1707,15 @@ async fn collect_platform(_report: &mut EnvironmentReport, _tun_name: &str) -> P
 #[cfg(test)]
 mod tests {
     #[test]
+    fn replaced_settings_are_a_finding() {
+        let report = EnvironmentReport {
+            settings_recovered: Some("defaults"),
+            ..EnvironmentReport::default()
+        };
+        assert!(findings(&report, None).contains(&"settings_recovered:defaults".to_owned()));
+    }
+
+    #[test]
     fn missing_external_url_opener_is_a_finding_without_vpn_configuration() {
         for available in [None, Some(true), Some(false)] {
             let report = EnvironmentReport {
@@ -2098,7 +2112,7 @@ clusters:
             install_kind: "deb",
             mihomo_path: None,
             hiddify_executable: None,
-            hiddify_data_dir: crate::hiddify_reset::resolve_data_dir(),
+            hiddify_data_dir: crate::hiddify_reset::resolve_data_dir(None),
         })
         .await;
         assert_eq!(report.system.os, std::env::consts::OS);

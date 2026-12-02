@@ -608,6 +608,30 @@ pub enum ConfigError {
     Persist(#[from] tempfile::PersistError),
 }
 
+/// What replaced settings that could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveredFrom {
+    LastSaved,
+    Defaults,
+}
+
+impl RecoveredFrom {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LastSaved => "last_saved",
+            Self::Defaults => "defaults",
+        }
+    }
+}
+
+/// Why settings were replaced at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigRecovery {
+    pub source: RecoveredFrom,
+    pub cause: &'static str,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
     path: PathBuf,
@@ -643,6 +667,60 @@ impl ConfigStore {
             return Ok(config);
         }
         self.load()
+    }
+
+    /// Loads settings for startup, and never lets an unreadable file keep the
+    /// application from opening (ADR 0142).
+    ///
+    /// The unreadable file is kept as `.corrupt`. The last settings that were
+    /// saved successfully are used, or defaults when there are none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] when the file cannot be read from disk, set
+    /// aside, or replaced.
+    pub fn load_or_recover(&self) -> Result<(AppConfig, Option<ConfigRecovery>), ConfigError> {
+        // A parser message can quote the offending line, which may hold a
+        // password, so only the kind of failure leaves this function.
+        let cause = match self.load_or_create() {
+            Ok(config) => return Ok((config, None)),
+            Err(ConfigError::Parse(_)) => "not_valid_toml",
+            Err(ConfigError::Validation(_)) => "invalid_values",
+            Err(ConfigError::UnsupportedSchema(_)) => "newer_schema",
+            Err(ConfigError::Io(cause)) if cause.kind() == std::io::ErrorKind::InvalidData => {
+                "not_text"
+            }
+            Err(cause) => return Err(cause),
+        };
+        fs::copy(&self.path, self.path.with_extension("toml.corrupt"))?;
+        let saved = Self {
+            path: self.last_good_path(),
+            profile: self.profile.clone(),
+        };
+        let restored = saved
+            .path
+            .is_file()
+            .then(|| saved.load())
+            .and_then(Result::ok);
+        let source = if restored.is_some() {
+            RecoveredFrom::LastSaved
+        } else {
+            RecoveredFrom::Defaults
+        };
+        let config = restored.unwrap_or_else(|| {
+            let mut config = AppConfig::default();
+            config.mihomo.isolate_from_installed_app(&self.profile);
+            config
+        });
+        self.write_atomic(&config)?;
+        // Platform normalization belongs to a load, so the caller sees the
+        // same values a later load returns.
+        let config = self.load()?;
+        Ok((config, Some(ConfigRecovery { source, cause })))
+    }
+
+    fn last_good_path(&self) -> PathBuf {
+        self.path.with_extension("toml.last-good")
     }
 
     /// Loads, migrates, and validates the stored configuration.
@@ -705,7 +783,16 @@ impl ConfigStore {
         config.schema_version = CURRENT_SCHEMA_VERSION;
         config.revision = current.revision.saturating_add(1);
         self.write_atomic(&config)?;
+        self.remember_last_good(&config)?;
         Ok(config)
+    }
+
+    fn remember_last_good(&self, config: &AppConfig) -> Result<(), ConfigError> {
+        Self {
+            path: self.last_good_path(),
+            profile: self.profile.clone(),
+        }
+        .write_atomic(config)
     }
 
     fn backup(&self) -> Result<(), ConfigError> {
@@ -967,6 +1054,48 @@ mod tests {
     /// `BIFLOW_DEV_PROFILE` of the machine running them.
     fn store(path: impl Into<PathBuf>) -> ConfigStore {
         ConfigStore::new(path, RuntimeProfile::Production)
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_never_stops_startup() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("config.toml");
+        let store = store(&path);
+        let mut config = store.load_or_create().expect("create");
+        config.behavior.show_taskbar_speed = !config.behavior.show_taskbar_speed;
+        let saved = store.save(config, 0).expect("save");
+        for (broken, cause) in [
+            (b"password = \"secret".as_slice(), "not_valid_toml"),
+            (b"\xff\xfe\x00".as_slice(), "not_text"),
+            (b"schema_version = 9999\n".as_slice(), "newer_schema"),
+        ] {
+            fs::write(&path, broken).expect("break");
+            let (loaded, recovery) = store.load_or_recover().expect("recover");
+            let recovery = recovery.expect("recovered");
+            assert_eq!(recovery.cause, cause);
+            assert_eq!(recovery.source, RecoveredFrom::LastSaved);
+            assert_eq!(loaded, saved);
+            assert_eq!(
+                fs::read(path.with_extension("toml.corrupt")).expect("kept"),
+                broken
+            );
+            assert_eq!(store.load().expect("load"), saved);
+        }
+    }
+
+    #[test]
+    fn settings_without_a_saved_copy_fall_back_to_defaults() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("config.toml");
+        fs::write(&path, "[[").expect("break");
+        let store = store(&path);
+        let (config, recovery) = store.load_or_recover().expect("recover");
+        assert_eq!(recovery.expect("recovered").source, RecoveredFrom::Defaults);
+        assert!(config.validate().is_empty());
+        assert_eq!(
+            store.load_or_recover().expect("second start"),
+            (config, None)
+        );
     }
 
     #[test]

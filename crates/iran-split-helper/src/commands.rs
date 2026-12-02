@@ -92,6 +92,7 @@ async fn dispatch(
             protocol_version: PROTOCOL_VERSION,
             authorized: true,
             active_generation: supervisor.status().await?.generation_id,
+            tun_name: Some(supervisor.settings().tun_name.clone()),
         }),
         HelperCommand::RegisterRuntimeGeneration {
             generation_id,
@@ -164,6 +165,9 @@ async fn dispatch(
         ),
         HelperCommand::StopSideTunnel { client_id } => {
             HelperReply::SideTunnel(supervisor.stop_side_tunnel(client_id).await?)
+        }
+        HelperCommand::ListSideTunnels => {
+            HelperReply::SideTunnels(supervisor.side_tunnel_statuses().await)
         }
         HelperCommand::EnsureInterfaceRoute { device } => {
             supervisor.ensure_interface_route(&device).await?;

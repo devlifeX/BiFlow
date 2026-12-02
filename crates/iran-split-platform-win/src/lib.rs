@@ -102,16 +102,19 @@ impl HelperClient {
     ) -> Result<HelperReply, WindowsBackendError> {
         let command_name = command.audit_name();
         let request_id = Uuid::new_v4();
-        info!(
-            event = "helper.request_started",
-            section = "helper_ipc",
-            initiator = "windows_platform_backend",
-            cause = "backend_operation",
-            trace_id = %request_id,
-            trace_route = "desktop_engine->windows_platform_backend->helper_ipc",
-            command = command_name,
-            "helper request started"
-        );
+        let poll = command.is_status_poll();
+        if !poll {
+            info!(
+                event = "helper.request_started",
+                section = "helper_ipc",
+                initiator = "windows_platform_backend",
+                cause = "backend_operation",
+                trace_id = %request_id,
+                trace_route = "desktop_engine->windows_platform_backend->helper_ipc",
+                command = command_name,
+                "helper request started"
+            );
+        }
         if let Err(cause) = command.validate() {
             error!(
                 event = "helper.request_failed",
@@ -127,6 +130,7 @@ impl HelperClient {
         }
         let result = self.request_validated(command).await;
         match &result {
+            Ok(_) if poll => {}
             Ok(_) => info!(
                 event = "helper.request_completed",
                 section = "helper_ipc",
@@ -313,7 +317,69 @@ impl WindowsBackend {
     }
 
     pub async fn update_config(&self, config: AppConfig) {
+        let outdated = iran_split_clients::drop_outdated_handles(
+            &config.clients,
+            &mut *self.egress_handles.lock().await,
+        );
+        for id in &outdated {
+            self.client_exit_ips.lock().await.remove(id);
+        }
+        if !outdated.is_empty() {
+            info!(
+                event = "client.endpoint_changed",
+                section = "clients",
+                initiator = "windows_platform_backend",
+                cause = "settings_saved",
+                trace_route = "tauri_command->windows_platform_backend->update_config",
+                clients = outdated.len(),
+                "dropped verified egress handles that no longer match the saved settings"
+            );
+        }
         *self.config.write().await = config;
+    }
+
+    /// Forgets side tunnels whose process ended on its own (ADR 0141).
+    async fn drop_exited_side_tunnels(&self) -> bool {
+        let tracked = self
+            .egress_handles
+            .lock()
+            .await
+            .iter()
+            .any(|handle| handle.kind == EgressKind::OwnedSideTunnel);
+        if !tracked {
+            return false;
+        }
+        // An unreachable helper is not evidence that a tunnel stopped.
+        let Ok(HelperReply::SideTunnels(statuses)) =
+            self.helper.request(HelperCommand::ListSideTunnels).await
+        else {
+            return false;
+        };
+        let running: Vec<Uuid> = statuses
+            .iter()
+            .filter(|status| status.running)
+            .filter_map(|status| status.client_id)
+            .collect();
+        let exited = iran_split_clients::drop_exited_tunnels(
+            &running,
+            &mut *self.egress_handles.lock().await,
+        );
+        for id in &exited {
+            self.client_exit_ips.lock().await.remove(id);
+            self.client_failures
+                .lock()
+                .await
+                .insert(*id, iran_split_clients::SIDE_TUNNEL_EXITED.into());
+            warn!(
+                event = "side_tunnel.stopped_unexpectedly",
+                section = "clients",
+                initiator = "recover_clients",
+                cause = "process_exited",
+                trace_route = "engine->windows_platform_backend->helper",
+                "a side tunnel is no longer running; its traffic stays blocked until it reconnects"
+            );
+        }
+        !exited.is_empty()
     }
 
     /// Reads at most `maximum` recent helper service log entries.
@@ -588,7 +654,11 @@ impl WindowsBackend {
             ExecutableSetting::Auto => None,
             ExecutableSetting::Path(path) => Some(path.clone()),
         };
-        let auth_file = write_side_tunnel_auth(username.as_deref(), password.as_deref())?;
+        let auth_file = write_side_tunnel_auth(
+            &self.paths.user_data_dir,
+            username.as_deref(),
+            password.as_deref(),
+        )?;
         let proxy = self.ready_proxy_endpoint(ready).await;
         let pinned_remote = self
             .pin_side_tunnel_remote(&profile, proxy.as_ref())
@@ -1494,6 +1564,7 @@ impl PlatformBackend for WindowsBackend {
                 available: true,
                 authorized: status.authorized,
                 version: Some(status.helper_version),
+                tun_name: status.tun_name,
             }),
             Ok(_) => Err(CoreError::Platform("unexpected helper status reply".into())),
             Err(WindowsBackendError::Io(error)) if is_helper_absent(&error) => {
@@ -1523,7 +1594,8 @@ impl PlatformBackend for WindowsBackend {
     }
 
     async fn recover_clients(&self) -> Result<bool, CoreError> {
-        self.recover_local_proxy_clients().await
+        let exited = self.drop_exited_side_tunnels().await;
+        Ok(self.recover_local_proxy_clients().await? || exited)
     }
 
     async fn retry_failed_side_tunnels(
@@ -2301,6 +2373,7 @@ fn discover_local_proxy_binary_in(
 /// Writes `username\npassword` to a private temp file for `--auth-user-pass`.
 /// Returns `None` when the instance has no credentials.
 fn write_side_tunnel_auth(
+    user_data_dir: &Path,
     username: Option<&str>,
     password: Option<&str>,
 ) -> Result<Option<NamedTempFile>, CoreError> {
@@ -2310,7 +2383,12 @@ fn write_side_tunnel_auth(
     if username.is_empty() {
         return Ok(None);
     }
-    let mut file = NamedTempFile::new().map_err(|error| platform_error(&error))?;
+    let directory = user_data_dir.join("side-tunnel");
+    fs::create_dir_all(&directory).map_err(|error| platform_error(&error))?;
+    let mut file = tempfile::Builder::new()
+        .prefix(iran_split_clients::AUTH_FILE_PREFIX)
+        .tempfile_in(&directory)
+        .map_err(|error| platform_error(&error))?;
     writeln!(file, "{username}")
         .and_then(|()| writeln!(file, "{password}"))
         .and_then(|()| file.flush())

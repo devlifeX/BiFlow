@@ -144,3 +144,7 @@ Keep this index current. Add a new ADR for each non-obvious change, or update th
 | [0138](./0138-maintained-timestamps.md)                        | Use maintained timestamp and URL dependencies                       | Accepted   |
 | [0139](./0139-hiddify-5-5-5.md)                                | Use Hiddify 5.5.5 for managed installation                          | Accepted   |
 | [0140](./0140-hiddify-5-9-15.md)                               | Verify managed Hiddify 5.9.15 packages                              | Accepted   |
+| [0141](./0141-privileged-helper-trust.md)                      | Limit what the desktop can ask the helper to run                    | Accepted   |
+| [0142](./0142-recover-unreadable-settings.md)                  | Open the app when the settings file is unreadable                   | Accepted   |
+| [0143](./0143-log-poll-transitions.md)                         | Log a poll only when its outcome changes                            | Accepted   |
+| [0144](./0144-complete-failed-and-overlapping-operations.md)   | Finish what a failed or overlapping operation started               | Accepted   |

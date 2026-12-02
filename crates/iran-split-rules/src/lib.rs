@@ -870,8 +870,10 @@ impl RuleManager {
     pub async fn restore(
         &self,
         document: DirectRulesDocument,
+        replaced_revision: u64,
     ) -> Result<DirectRulesDocument, RuleError> {
         let mut current = self.document.lock().await;
+        ensure_revision(&current, replaced_revision)?;
         self.publish_and_replace(&mut current, document)
     }
 
@@ -1502,13 +1504,45 @@ mod tests {
         assert!(manager.add("example.com", 0).await.is_err());
         assert_eq!(manager.list().await, previous);
         assert!(manager
-            .restore(RoutePinsDocument {
-                revision: 42,
-                ..RoutePinsDocument::default()
-            })
+            .restore(
+                RoutePinsDocument {
+                    revision: 42,
+                    ..RoutePinsDocument::default()
+                },
+                previous.revision,
+            )
             .await
             .is_err());
         assert_eq!(manager.list().await, previous);
+    }
+
+    #[tokio::test]
+    async fn undoing_a_failed_apply_never_removes_a_newer_change() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let manager = RuleManager::load(
+            directory.path().join("direct-rules.json"),
+            Arc::new(FixedResolver),
+        )
+        .expect("manager");
+        let before = manager.list().await;
+        let first = manager
+            .add("example.com", before.revision)
+            .await
+            .expect("first");
+        let second = manager
+            .add("example.org", first.revision)
+            .await
+            .expect("second");
+        assert!(matches!(
+            manager.restore(before.clone(), first.revision).await,
+            Err(RuleError::RevisionConflict { .. })
+        ));
+        assert_eq!(manager.list().await, second);
+        manager
+            .restore(first.clone(), second.revision)
+            .await
+            .expect("latest change is undone");
+        assert_eq!(manager.list().await.pins, first.pins);
     }
 
     #[tokio::test]

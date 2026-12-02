@@ -155,109 +155,163 @@ fn unchanged_after_clear(original: &Snapshot, current: &Snapshot) -> bool {
     matches!(current.mode.as_str(), "none" | "0" | "") && current == &disabled
 }
 
+/// Where this desktop session keeps its proxy settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Desktop {
+    Gnome,
+    /// KDE with the `kreadconfig` / `kwriteconfig` generation that is installed.
+    Kde(KdeTools),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KdeTools {
+    Five,
+    Six,
+}
+
+impl KdeTools {
+    const fn read(self) -> &'static str {
+        match self {
+            Self::Five => "kreadconfig5",
+            Self::Six => "kreadconfig6",
+        }
+    }
+
+    const fn write(self) -> &'static str {
+        match self {
+            Self::Five => "kwriteconfig5",
+            Self::Six => "kwriteconfig6",
+        }
+    }
+}
+
+/// `gsettings` is installed on most KDE systems too, so its presence does not
+/// say which desktop is in use. The session names itself.
+fn select_desktop(session: &str, installed: impl Fn(&str) -> bool) -> Option<Desktop> {
+    let kde = [KdeTools::Six, KdeTools::Five]
+        .into_iter()
+        .find(|tools| installed(tools.read()) && installed(tools.write()))
+        .map(Desktop::Kde);
+    let gnome = installed("gsettings").then_some(Desktop::Gnome);
+    let is_kde = session
+        .split(':')
+        .any(|name| name.eq_ignore_ascii_case("kde"));
+    if is_kde {
+        kde.or(gnome)
+    } else {
+        gnome.or(kde)
+    }
+}
+
+fn current_desktop() -> Option<Desktop> {
+    let session = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    select_desktop(&session, which)
+}
+
 async fn read_current() -> Result<Option<Snapshot>, CoreError> {
-    if which("gsettings") {
-        return Ok(Some(read_gnome().await?));
-    }
-    if which("kreadconfig5") {
-        return Ok(Some(read_kde().await?));
-    }
-    Ok(None)
+    Ok(match current_desktop() {
+        Some(Desktop::Gnome) => Some(read_gnome().await?),
+        Some(Desktop::Kde(tools)) => Some(read_kde(tools).await?),
+        None => None,
+    })
 }
 
 async fn apply_disabled() -> Result<(), CoreError> {
-    if which("gsettings") {
-        run_ok(
-            "gsettings",
-            &["set", "org.gnome.system.proxy", "mode", "none"],
-        )
-        .await?;
+    match current_desktop() {
+        Some(Desktop::Gnome) => {
+            run_ok(
+                "gsettings",
+                &["set", "org.gnome.system.proxy", "mode", "none"],
+            )
+            .await
+        }
+        Some(Desktop::Kde(tools)) => kde_write(tools, "ProxyType", "0").await,
+        None => Ok(()),
     }
-    if which("kwriteconfig5") {
-        kde_write("ProxyType", "0").await?;
-    }
-    Ok(())
 }
 
 async fn apply_snapshot(snapshot: &Snapshot) -> Result<(), CoreError> {
-    if which("gsettings") {
-        run_ok(
-            "gsettings",
-            &[
-                "set",
-                "org.gnome.system.proxy.http",
-                "host",
-                &snapshot.http_host,
-            ],
-        )
-        .await?;
-        run_ok(
-            "gsettings",
-            &[
-                "set",
-                "org.gnome.system.proxy.http",
-                "port",
-                &snapshot.http_port,
-            ],
-        )
-        .await?;
-        run_ok(
-            "gsettings",
-            &[
-                "set",
-                "org.gnome.system.proxy.https",
-                "host",
-                &snapshot.https_host,
-            ],
-        )
-        .await?;
-        run_ok(
-            "gsettings",
-            &[
-                "set",
-                "org.gnome.system.proxy.https",
-                "port",
-                &snapshot.https_port,
-            ],
-        )
-        .await?;
-        run_ok(
-            "gsettings",
-            &[
-                "set",
-                "org.gnome.system.proxy.socks",
-                "host",
-                &snapshot.socks_host,
-            ],
-        )
-        .await?;
-        run_ok(
-            "gsettings",
-            &[
-                "set",
-                "org.gnome.system.proxy.socks",
-                "port",
-                &snapshot.socks_port,
-            ],
-        )
-        .await?;
-        run_ok(
-            "gsettings",
-            &["set", "org.gnome.system.proxy", "mode", &snapshot.mode],
-        )
-        .await?;
+    match current_desktop() {
+        Some(Desktop::Gnome) => apply_gnome_snapshot(snapshot).await,
+        Some(Desktop::Kde(tools)) => apply_kde_snapshot(tools, snapshot).await,
+        None => Ok(()),
     }
-    if which("kwriteconfig5") {
-        apply_kde_snapshot(snapshot).await?;
-    }
+}
+
+async fn apply_gnome_snapshot(snapshot: &Snapshot) -> Result<(), CoreError> {
+    run_ok(
+        "gsettings",
+        &[
+            "set",
+            "org.gnome.system.proxy.http",
+            "host",
+            &snapshot.http_host,
+        ],
+    )
+    .await?;
+    run_ok(
+        "gsettings",
+        &[
+            "set",
+            "org.gnome.system.proxy.http",
+            "port",
+            &snapshot.http_port,
+        ],
+    )
+    .await?;
+    run_ok(
+        "gsettings",
+        &[
+            "set",
+            "org.gnome.system.proxy.https",
+            "host",
+            &snapshot.https_host,
+        ],
+    )
+    .await?;
+    run_ok(
+        "gsettings",
+        &[
+            "set",
+            "org.gnome.system.proxy.https",
+            "port",
+            &snapshot.https_port,
+        ],
+    )
+    .await?;
+    run_ok(
+        "gsettings",
+        &[
+            "set",
+            "org.gnome.system.proxy.socks",
+            "host",
+            &snapshot.socks_host,
+        ],
+    )
+    .await?;
+    run_ok(
+        "gsettings",
+        &[
+            "set",
+            "org.gnome.system.proxy.socks",
+            "port",
+            &snapshot.socks_port,
+        ],
+    )
+    .await?;
+    run_ok(
+        "gsettings",
+        &["set", "org.gnome.system.proxy", "mode", &snapshot.mode],
+    )
+    .await?;
     Ok(())
 }
 
-async fn read_kde() -> Result<Snapshot, CoreError> {
-    let proxy_type = kde_read("ProxyType").await?;
-    let http = parse_kde_proxy(&kde_read("httpProxy").await?);
-    let https = parse_kde_proxy(&kde_read("httpsProxy").await?);
-    let socks = parse_kde_proxy(&kde_read("socksProxy").await?);
+async fn read_kde(tools: KdeTools) -> Result<Snapshot, CoreError> {
+    let proxy_type = kde_read(tools, "ProxyType").await?;
+    let http = parse_kde_proxy(&kde_read(tools, "httpProxy").await?);
+    let https = parse_kde_proxy(&kde_read(tools, "httpsProxy").await?);
+    let socks = parse_kde_proxy(&kde_read(tools, "socksProxy").await?);
     Ok(Snapshot {
         mode: if proxy_type == "1" {
             "manual".into()
@@ -273,31 +327,48 @@ async fn read_kde() -> Result<Snapshot, CoreError> {
     })
 }
 
-async fn apply_kde_snapshot(snapshot: &Snapshot) -> Result<(), CoreError> {
+async fn apply_kde_snapshot(tools: KdeTools, snapshot: &Snapshot) -> Result<(), CoreError> {
+    for (key, scheme, host, port) in [
+        (
+            "httpProxy",
+            "http",
+            &snapshot.http_host,
+            &snapshot.http_port,
+        ),
+        (
+            "httpsProxy",
+            "http",
+            &snapshot.https_host,
+            &snapshot.https_port,
+        ),
+        (
+            "socksProxy",
+            "socks",
+            &snapshot.socks_host,
+            &snapshot.socks_port,
+        ),
+    ] {
+        kde_write(tools, key, &kde_proxy_value(scheme, host, port)).await?;
+    }
     kde_write(
-        "httpProxy",
-        &format!("http://{}:{}", snapshot.http_host, snapshot.http_port),
-    )
-    .await?;
-    kde_write(
-        "httpsProxy",
-        &format!("http://{}:{}", snapshot.https_host, snapshot.https_port),
-    )
-    .await?;
-    kde_write(
-        "socksProxy",
-        &format!("socks://{}:{}", snapshot.socks_host, snapshot.socks_port),
-    )
-    .await?;
-    kde_write(
+        tools,
         "ProxyType",
         if snapshot.mode == "manual" { "1" } else { "0" },
     )
     .await
 }
 
-async fn kde_read(key: &str) -> Result<String, CoreError> {
-    let output = Command::new("kreadconfig5")
+/// KDE separates host and port with a space. An unset entry stays empty.
+fn kde_proxy_value(scheme: &str, host: &str, port: &str) -> String {
+    if host.is_empty() {
+        String::new()
+    } else {
+        format!("{scheme}://{host} {port}")
+    }
+}
+
+async fn kde_read(tools: KdeTools, key: &str) -> Result<String, CoreError> {
+    let output = Command::new(tools.read())
         .args([
             "--file",
             "kioslaverc",
@@ -318,9 +389,9 @@ async fn kde_read(key: &str) -> Result<String, CoreError> {
     }
 }
 
-async fn kde_write(key: &str, value: &str) -> Result<(), CoreError> {
+async fn kde_write(tools: KdeTools, key: &str, value: &str) -> Result<(), CoreError> {
     run_ok(
-        "kwriteconfig5",
+        tools.write(),
         &[
             "--file",
             "kioslaverc",
@@ -338,7 +409,7 @@ fn parse_kde_proxy(value: &str) -> (String, String) {
     let trimmed = value.trim();
     let without_scheme = trimmed.rsplit("://").next().unwrap_or(trimmed);
     without_scheme
-        .rsplit_once(':')
+        .rsplit_once([' ', ':'])
         .map_or((without_scheme.to_owned(), "0".into()), |(host, port)| {
             (host.to_owned(), port.to_owned())
         })
@@ -484,6 +555,50 @@ mod tests {
         assert!(!saved_proxy_uses(&persist, "127.0.0.1", 12334).unwrap());
         write_snapshot(&persist, &started).unwrap();
         assert!(saved_proxy_uses(&persist, "127.0.0.1", 12334).unwrap());
+    }
+
+    #[test]
+    fn the_session_decides_which_desktop_is_read() {
+        let everything = |_: &str| true;
+        let only = |names: &'static [&'static str]| move |name: &str| names.contains(&name);
+        assert_eq!(
+            select_desktop("KDE", everything),
+            Some(Desktop::Kde(KdeTools::Six))
+        );
+        assert_eq!(
+            select_desktop("ubuntu:GNOME", everything),
+            Some(Desktop::Gnome)
+        );
+        assert_eq!(
+            select_desktop("KDE", only(&["gsettings", "kreadconfig5", "kwriteconfig5"])),
+            Some(Desktop::Kde(KdeTools::Five))
+        );
+        assert_eq!(
+            select_desktop("KDE", only(&["gsettings"])),
+            Some(Desktop::Gnome)
+        );
+        assert_eq!(
+            select_desktop("", only(&["kreadconfig6", "kwriteconfig6"])),
+            Some(Desktop::Kde(KdeTools::Six))
+        );
+        assert_eq!(select_desktop("KDE", only(&[])), None);
+    }
+
+    #[test]
+    fn kde_proxy_values_are_read_in_both_forms_and_round_trip() {
+        for value in ["http://127.0.0.1 12334", "http://127.0.0.1:12334"] {
+            assert_eq!(
+                parse_kde_proxy(value),
+                ("127.0.0.1".to_owned(), "12334".to_owned())
+            );
+        }
+        let value = kde_proxy_value("socks", "127.0.0.1", "12334");
+        assert_eq!(
+            parse_kde_proxy(&value),
+            ("127.0.0.1".to_owned(), "12334".to_owned())
+        );
+        assert_eq!(kde_proxy_value("http", "", "0"), "");
+        assert_eq!(parse_kde_proxy(""), (String::new(), "0".to_owned()));
     }
 
     #[test]

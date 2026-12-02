@@ -169,6 +169,10 @@ const resources = {
       downloadInstall: "Download & install",
       downloadOpenVpn: "Download OpenVPN",
       downloadPageUnavailable: "Could not open the download page.",
+      settingsRecovered_last_saved:
+        "The settings file was damaged. BiFlow loaded your last saved settings.",
+      settingsRecovered_defaults:
+        "The settings file was damaged. BiFlow started with default settings; check your clients.",
       downloadWindscribeConfig: "Get Windscribe config",
       directTooltip:
         "Traffic leaves over your physical network with your real IP.",
@@ -593,6 +597,10 @@ const resources = {
       downloadInstall: "دانلود و نصب",
       downloadOpenVpn: "دانلود OpenVPN",
       downloadPageUnavailable: "صفحهٔ دانلود باز نشد.",
+      settingsRecovered_last_saved:
+        "فایل تنظیمات خراب بود. آخرین تنظیمات ذخیره‌شده بارگذاری شد.",
+      settingsRecovered_defaults:
+        "فایل تنظیمات خراب بود. برنامه با تنظیمات پیش‌فرض باز شد؛ کلاینت‌ها را بررسی کنید.",
       downloadWindscribeConfig: "دانلود کانفیگ Windscribe",
       directTooltip: "ترافیک با آی‌پی واقعی از شبکه فیزیکی خارج می‌شود.",
       clientDetails: "تنظیمات و میزبان‌های سنجاق‌شده",

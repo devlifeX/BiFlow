@@ -20,6 +20,12 @@ const INSTALL_LOG: &str = r"C:\ProgramData\iran-split\install.log";
 /// Builtin\Users. Medium-integrity desktop processes can then write generations
 /// that the SYSTEM helper later publishes. `(OI)(CI)M` is modify, inherited.
 const USERS_MODIFY_ACE: &str = "*S-1-5-32-545:(OI)(CI)M";
+/// SYSTEM and Administrators full control; `Builtin\Users` read and execute.
+const ADMINISTRATORS_ONLY_ACES: [&str; 3] = [
+    "*S-1-5-18:(OI)(CI)F",
+    "*S-1-5-32-544:(OI)(CI)F",
+    "*S-1-5-32-545:(OI)(CI)RX",
+];
 const TASK_NAME: &str = "BiFlowHelper";
 const PIPE_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const PIPE_READY_POLL: Duration = Duration::from_millis(100);
@@ -142,6 +148,8 @@ fn install_inner(
     fs::create_dir_all(&bin)?;
     fs::create_dir_all(root.join("runtime"))?;
     fs::create_dir_all(&staging_dir)?;
+    restrict_to_administrators(&bin)?;
+    restrict_to_administrators(&root.join("runtime"))?;
     grant_users_modify(&staging_dir)?;
     stop_previous_helper();
     super::copy_file_unless_same(&helper_src, &helper_dest)?;
@@ -252,6 +260,28 @@ fn grant_users_modify(path: &Path) -> Result<(), HelperServiceError> {
     }
     Err(HelperServiceError::Install(format!(
         "could not grant Users modify on the helper staging directory: {}",
+        detail.chars().take(300).collect::<String>()
+    )))
+}
+
+/// `ProgramData` lets ordinary users add files to a new directory. SYSTEM
+/// loads its executables from `bin`, so nobody else may place a file there.
+fn restrict_to_administrators(path: &Path) -> Result<(), HelperServiceError> {
+    let output = Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .args(ADMINISTRATORS_ONLY_ACES)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let mut detail = super::single_line(&super::decode_console_output(&output.stderr));
+    if detail.is_empty() {
+        detail = super::single_line(&super::decode_console_output(&output.stdout));
+    }
+    Err(HelperServiceError::Install(format!(
+        "could not protect the helper directory: {}",
         detail.chars().take(300).collect::<String>()
     )))
 }

@@ -73,6 +73,17 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const settingsRecovered = store.boot?.settings_recovered ?? null;
+  useEffect(() => {
+    if (settingsRecovered) {
+      useAppStore.setState({
+        error: t(`settingsRecovered_${settingsRecovered}`),
+      });
+    }
+    // Shown once per start; changing the language must not reopen it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsRecovered]);
+
   useEffect(() => {
     let unsubscribe: () => void = () => undefined;
     void desktop

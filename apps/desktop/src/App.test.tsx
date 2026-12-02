@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { App } from "./App";
@@ -77,6 +77,20 @@ describe("App", () => {
       "aria-selected",
       "true",
     );
+  });
+
+  it("says so when startup replaced unreadable settings", async () => {
+    render(<App />);
+    await waitFor(() => expect(useAppStore.getState().boot).not.toBeNull());
+    const { boot } = useAppStore.getState();
+    act(() => {
+      useAppStore.setState({
+        boot: boot && { ...boot, settings_recovered: "defaults" },
+      });
+    });
+    expect(
+      await screen.findByText(/The settings file was damaged/),
+    ).toBeInTheDocument();
   });
 
   it("opens the legacy About page as the Settings About tab", async () => {
