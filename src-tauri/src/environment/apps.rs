@@ -14,11 +14,7 @@ use jiff::{
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
-use std::{
-    path::{Path, PathBuf},
-    sync::OnceLock,
-    time::Duration,
-};
+use std::{path::Path, sync::OnceLock, time::Duration};
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct RuntimeInfo {
@@ -229,35 +225,6 @@ pub(super) fn path_location(path: &Path, data_dir: Option<&Path>) -> &'static st
         "home"
     } else {
         "other"
-    }
-}
-
-/// `OpenVPN` paths the helper searches (`iran-split-helper` `candidate_binaries`).
-pub(super) fn openvpn_candidates() -> Vec<PathBuf> {
-    if cfg!(windows) {
-        let mut paths = Vec::new();
-        for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(root) = std::env::var_os(variable) {
-                paths.push(
-                    PathBuf::from(root)
-                        .join("OpenVPN")
-                        .join("bin")
-                        .join("openvpn.exe"),
-                );
-            }
-        }
-        paths.push(PathBuf::from(r"C:\Program Files\OpenVPN\bin\openvpn.exe"));
-        paths
-    } else {
-        [
-            "/usr/sbin/openvpn",
-            "/usr/bin/openvpn",
-            "/sbin/openvpn",
-            "/bin/openvpn",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .collect()
     }
 }
 
@@ -890,6 +857,9 @@ fn side_tunnel_findings(report: &EnvironmentReport, findings: &mut Vec<String>) 
     {
         findings.push("openvpn_binary_missing".into());
     }
+    if openvpn_needed && report.system.os == "macos" {
+        findings.push("openvpn_side_tunnel_unsupported_on_macos".into());
+    }
 }
 
 #[cfg(test)]
@@ -1086,6 +1056,39 @@ mod tests {
                 "side_tunnel_credentials_missing:windscribe",
                 "side_tunnel_remote_not_pinned:windscribe",
                 "openvpn_binary_missing",
+            ]
+        );
+    }
+
+    #[test]
+    fn installed_macos_openvpn_still_reports_the_tunnel_limitation() {
+        let report = EnvironmentReport {
+            system: super::super::SystemInfo {
+                os: "macos",
+                ..super::super::SystemInfo::default()
+            },
+            apps: AppsInfo {
+                openvpn: Some(BinaryInfo {
+                    found: true,
+                    location: "system",
+                    version: None,
+                }),
+                side_tunnels: vec![SideTunnelProfile {
+                    preset: "openvpn",
+                    enabled: true,
+                    ..SideTunnelProfile::default()
+                }],
+                ..AppsInfo::default()
+            },
+            ..EnvironmentReport::default()
+        };
+        let mut found = Vec::new();
+        side_tunnel_findings(&report, &mut found);
+        assert_eq!(
+            found,
+            [
+                "side_tunnel_no_profile:openvpn",
+                "openvpn_side_tunnel_unsupported_on_macos"
             ]
         );
     }

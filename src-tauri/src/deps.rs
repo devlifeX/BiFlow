@@ -241,6 +241,57 @@ fn lookup_on_path(names: &[&str]) -> Vec<PathBuf> {
     )
 }
 
+pub(crate) fn known_openvpn_binary() -> Option<PathBuf> {
+    first_existing(&openvpn_candidates(std::env::consts::OS))
+}
+
+pub(crate) fn openvpn_binary_installed() -> bool {
+    let name = if cfg!(windows) {
+        "openvpn.exe"
+    } else {
+        "openvpn"
+    };
+    known_openvpn_binary().is_some() || !lookup_on_path(&[name]).is_empty()
+}
+
+// Desktop discovery only. The privileged helper has its own executable policy.
+fn openvpn_candidates(platform: &str) -> Vec<PathBuf> {
+    const UNIX: &[&str] = &[
+        "/usr/sbin/openvpn",
+        "/usr/bin/openvpn",
+        "/sbin/openvpn",
+        "/bin/openvpn",
+    ];
+    const HOMEBREW: &[&str] = &[
+        "/opt/homebrew/opt/openvpn/sbin/openvpn",
+        "/usr/local/opt/openvpn/sbin/openvpn",
+        "/opt/homebrew/sbin/openvpn",
+        "/usr/local/sbin/openvpn",
+    ];
+    if platform == "windows" {
+        return ["ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|root| {
+                PathBuf::from(root)
+                    .join("OpenVPN")
+                    .join("bin")
+                    .join("openvpn.exe")
+            })
+            .chain([
+                PathBuf::from(r"C:\Program Files\OpenVPN\bin\openvpn.exe"),
+                PathBuf::from(r"C:\Program Files (x86)\OpenVPN\bin\openvpn.exe"),
+            ])
+            .collect();
+    }
+    let platform_paths = if platform == "macos" { HOMEBREW } else { &[] };
+    platform_paths
+        .iter()
+        .chain(UNIX)
+        .map(PathBuf::from)
+        .collect()
+}
+
 #[cfg(any(windows, test))]
 fn has_extension(name: &str, extension: &str) -> bool {
     Path::new(name)
@@ -1103,6 +1154,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_finds_homebrew_openvpn_without_path() {
+        let mac = openvpn_candidates("macos");
+        let linux = openvpn_candidates("linux");
+        for expected in [
+            "/opt/homebrew/opt/openvpn/sbin/openvpn",
+            "/usr/local/opt/openvpn/sbin/openvpn",
+            "/opt/homebrew/sbin/openvpn",
+            "/usr/local/sbin/openvpn",
+        ] {
+            assert!(mac.iter().any(|path| path == Path::new(expected)));
+            assert!(!linux.iter().any(|path| path == Path::new(expected)));
+            let fixture = tempfile::tempdir().unwrap();
+            let candidates: Vec<_> = mac
+                .iter()
+                .map(|path| fixture.path().join(path.strip_prefix("/").unwrap()))
+                .collect();
+            assert_eq!(first_existing(&candidates), None);
+            let cli = fixture.path().join(expected.trim_start_matches('/'));
+            fs::create_dir_all(cli.parent().unwrap()).unwrap();
+            fs::write(&cli, "synthetic installation").unwrap();
+            assert_eq!(first_existing(&candidates), Some(cli));
+        }
+    }
+
+    #[test]
     fn zip_extraction_keeps_nested_files_inside_destination() {
         let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for name in ["nested/mihomo.exe", "../outside.exe"] {
@@ -1438,18 +1514,28 @@ mod tests {
 
     #[test]
     fn existing_binaries_in_data_dir_hide_install() {
-        let dir = std::env::temp_dir().join(format!("biflow-deps-{}", std::process::id()));
-        let apps = dir.join("apps");
-        let bin = dir.join("bin");
-        fs::create_dir_all(&apps).expect("apps");
-        fs::create_dir_all(&bin).expect("bin");
-        fs::write(apps.join("Hiddify.AppImage"), b"elf").expect("hiddify");
-        fs::write(mihomo_install_path(&dir), b"elf").expect("mihomo");
-        let status = dependency_status(&dir);
-        fs::remove_dir_all(&dir).expect("cleanup dependency fixture");
-        assert!(status
+        let directory = tempfile::tempdir().expect("dependency fixture");
+        let data = directory.path();
+        let hiddify = data.join(match std::env::consts::OS {
+            "macos" => "apps/Hiddify.app/Contents/MacOS/Hiddify",
+            "windows" => "apps/Hiddify/Hiddify.exe",
+            _ => "apps/Hiddify.AppImage",
+        });
+        let mihomo = mihomo_install_path(data);
+        fs::create_dir_all(hiddify.parent().expect("Hiddify directory")).expect("apps");
+        fs::create_dir_all(mihomo.parent().expect("Mihomo directory")).expect("bin");
+        fs::write(&hiddify, b"fixture").expect("hiddify");
+        fs::write(mihomo, b"fixture").expect("mihomo");
+        let status = dependency_status(data);
+        let hiddify_status = status
             .iter()
-            .any(|item| item.id == "hiddify" && item.installed));
+            .find(|item| item.id == "hiddify")
+            .expect("Hiddify status");
+        assert!(hiddify_status.installed);
+        assert_eq!(
+            hiddify_status.path.as_deref().map(Path::new),
+            Some(hiddify.as_path())
+        );
         assert!(status
             .iter()
             .any(|item| item.id == "mihomo" && item.installed));

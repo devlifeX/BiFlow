@@ -72,6 +72,21 @@ If a required command fails or emits a warning from project code, fix it in the 
 
 ## Lessons
 
+- Use a platform-native Hiddify path in dependency status fixtures and assert
+  which file was selected. A Linux AppImage fixture on macOS only passed when
+  a real Hiddify app was installed on the developer's host (ADR 0141).
+
+- A settings recovery fixture must compare with an ordinary load of the saved
+  settings. macOS normalizes the TUN name and DNS port on load, so comparing
+  with the immediate save result fails even when recovery succeeds (ADR 0142).
+
+- A Finder-launched application can have a different PATH from the terminal.
+  Check both standard Homebrew prefixes for the OpenVPN CLI in the desktop,
+  and refresh the check on window focus after installation. Track CLI
+  presence separately from supported side-tunnel routing. Use the desktop's
+  candidate list for environment snapshots and remove the old collector's
+  `PathBuf` import when the list moves (ADR 0075).
+
 - A path or a file that reaches the helper over IPC is attacker input, even
   from the authorized user: the helper is root and the desktop is not. "Regular,
   non-symlink file" is not trust. Check who can change the file and every
