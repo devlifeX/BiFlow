@@ -188,8 +188,12 @@ struct RuleProvider {
     #[serde(rename = "type")]
     kind: String,
     behavior: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     format: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     path: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    payload: Vec<String>,
 }
 
 /// Generates a validated Mihomo YAML document and its SHA-256 digest.
@@ -301,7 +305,7 @@ pub fn generate_config_with_handles(
     // ADR 0058 (witness: console.kavenegar.com) and ADR 0061.
     let apply_direct_dns =
         app.mihomo.direct_dns_preset.applies_direct_policy() && !direct_dns.is_empty();
-    let fake_ip_filter = vec![
+    let mut fake_ip_filter = vec![
         "+.lan".into(),
         "+.local".into(),
         // `localhost` is not covered by `+.local`. If it receives a fake-ip
@@ -317,6 +321,19 @@ pub fn generate_config_with_handles(
         "rule-set:iran-domains".into(),
         "rule-set:iran-business-domains".into(),
     ];
+    let mut rule_providers = providers(app);
+    let mut nameserver_policy = if apply_direct_dns {
+        direct_nameserver_policy(&direct_dns)
+    } else {
+        BTreeMap::new()
+    };
+    if let Some(provider) = direct_pattern_provider(custom_rules) {
+        rule_providers.insert("custom-direct-patterns".into(), provider);
+        fake_ip_filter.push("rule-set:custom-direct-patterns".into());
+        if apply_direct_dns {
+            nameserver_policy.insert("rule-set:custom-direct-patterns".into(), direct_dns.clone());
+        }
+    }
     let document = MihomoConfigDocument {
         mixed_port: app.mihomo.mixed_port,
         allow_lan: false,
@@ -383,11 +400,7 @@ pub fn generate_config_with_handles(
             } else {
                 Vec::new()
             },
-            nameserver_policy: if apply_direct_dns {
-                direct_nameserver_policy(&direct_dns)
-            } else {
-                BTreeMap::new()
-            },
+            nameserver_policy,
         },
         sniffer: SnifferConfig {
             enable: true,
@@ -452,7 +465,7 @@ pub fn generate_config_with_handles(
                 proxies: vec![outbound.name.clone()],
             })
             .collect(),
-        rule_providers: providers(app),
+        rule_providers,
         rules,
     };
     validate_custom_rules(custom_rules)?;
@@ -477,21 +490,41 @@ fn nameservers(match_target: &str) -> Vec<String> {
     ]
 }
 
-/// Inline `DOMAIN-SUFFIX` rules for every user domain pin, ordered by
-/// specificity (label count, descending) so the longest matching pin wins.
-/// Pins of disabled clients are skipped, matching the "disable keeps pins
-/// but does not emit them" contract. Clash `DOMAIN-SUFFIX,google.com`
-/// matches the apex and every subdomain.
+// The domain file format cannot express arbitrary regular expressions.
+// Use the same validated expressions in both DNS and traffic rules.
+fn direct_pattern_provider(document: &RoutePinsDocument) -> Option<RuleProvider> {
+    let payload: Vec<_> = document
+        .pins
+        .iter()
+        .filter_map(|pin| match (&pin.target, pin.outbound) {
+            (DirectTarget::Pattern(pattern), iran_split_rules::Outbound::Direct) => {
+                Some(format!("DOMAIN-REGEX,{}", pattern.expression()))
+            }
+            _ => None,
+        })
+        .collect();
+    (!payload.is_empty()).then_some(RuleProvider {
+        kind: "inline".into(),
+        behavior: "classical".into(),
+        format: String::new(),
+        path: String::new(),
+        payload,
+    })
+}
+
+/// Emit enabled pins in the same order as the offline route tester.
 fn ordered_domain_pin_rules(
     app: &AppConfig,
     custom_rules: &RoutePinsDocument,
     live: &[EgressHandle],
     routing: &[EgressHandle],
 ) -> Vec<String> {
-    let mut pins: Vec<(&str, String)> = Vec::new();
+    let mut pins = Vec::new();
     for pin in &custom_rules.pins {
-        let iran_split_rules::DirectTarget::Domain(domain) = &pin.target else {
-            continue;
+        let rule = match &pin.target {
+            DirectTarget::Domain(domain) => format!("DOMAIN-SUFFIX,{domain}"),
+            DirectTarget::Pattern(pattern) => format!("DOMAIN-REGEX,{}", pattern.expression()),
+            DirectTarget::Ip(_) => continue,
         };
         let target = match pin.outbound {
             iran_split_rules::Outbound::Direct => "DIRECT".into(),
@@ -506,16 +539,10 @@ fn ordered_domain_pin_rules(
                 client_rule_target(app, client, live, routing)
             }
         };
-        pins.push((domain.as_str(), target));
+        pins.push((pin.target.domain_order(), format!("{rule},{target}")));
     }
-    pins.sort_by(|left, right| {
-        iran_split_rules::domain_specificity(right.0)
-            .cmp(&iran_split_rules::domain_specificity(left.0))
-            .then_with(|| left.0.cmp(right.0))
-    });
-    pins.into_iter()
-        .map(|(domain, target)| format!("DOMAIN-SUFFIX,{domain},{target}"))
-        .collect()
+    pins.sort_by_key(|(order, _)| *order);
+    pins.into_iter().map(|(_, rule)| rule).collect()
 }
 
 /// Rule target for one enabled client. User pins keep the client group even
@@ -726,6 +753,7 @@ fn providers(app: &AppConfig) -> BTreeMap<String, RuleProvider> {
                 kind: "file".into(),
                 behavior: behavior.into(),
                 format: "text".into(),
+                payload: Vec::new(),
                 path: path.into(),
             },
         );
@@ -738,6 +766,7 @@ fn providers(app: &AppConfig) -> BTreeMap<String, RuleProvider> {
                 kind: "file".into(),
                 behavior: "domain".into(),
                 format: "text".into(),
+                payload: Vec::new(),
                 path: format!("custom-{id}-domains.txt"),
             },
         );
@@ -747,6 +776,7 @@ fn providers(app: &AppConfig) -> BTreeMap<String, RuleProvider> {
                 kind: "file".into(),
                 behavior: "ipcidr".into(),
                 format: "text".into(),
+                payload: Vec::new(),
                 path: format!("custom-{id}-ips.txt"),
             },
         );
@@ -1074,6 +1104,7 @@ impl ControllerClient {
     /// failures are skipped so a vanished id cannot fail the apply.
     pub async fn close_connections_matching(&self, pin: &str) -> Result<usize, MihomoError> {
         let snapshot = self.connections_snapshot().await?;
+        let matcher = connection_matcher(pin);
         let mut closed = 0_usize;
         for entry in snapshot.connections {
             if entry.id.is_empty() {
@@ -1084,7 +1115,7 @@ impl ControllerClient {
             } else {
                 entry.metadata.host.as_str()
             };
-            if !pin_matches_connection(pin, host, &entry.metadata.destination_ip) {
+            if !matcher(host, &entry.metadata.destination_ip) {
                 continue;
             }
             let response = self
@@ -1457,15 +1488,26 @@ impl From<ConnectionEntry> for ActiveConnection {
 /// destination address. `notgoogle.com` does not match `google.com`.
 #[must_use]
 pub fn pin_matches_connection(pin: &str, host: &str, destination_ip: &str) -> bool {
+    connection_matcher(pin)(host, destination_ip)
+}
+
+fn connection_matcher(pin: &str) -> impl Fn(&str, &str) -> bool {
+    let pattern = match DirectTarget::parse(pin) {
+        Ok(DirectTarget::Pattern(pattern)) => Some(pattern),
+        _ => None,
+    };
     let pin = pin.trim().trim_end_matches('.').to_ascii_lowercase();
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if pin.is_empty() {
-        return false;
+    let ip = pin.parse::<IpAddr>().is_ok();
+    move |host, destination_ip| {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if let Some(pattern) = &pattern {
+            return host.parse::<IpAddr>().is_err() && pattern.matches(&host);
+        }
+        if ip {
+            return destination_ip.eq_ignore_ascii_case(&pin) || host == pin;
+        }
+        !pin.is_empty() && iran_split_rules::domain_matches_pin(&host, &pin)
     }
-    if pin.parse::<IpAddr>().is_ok() {
-        return destination_ip.eq_ignore_ascii_case(&pin) || host == pin;
-    }
-    host == pin || host.ends_with(&format!(".{pin}"))
 }
 
 fn classify_outbound(chains: &[String], rule: &str) -> String {
@@ -1913,7 +1955,7 @@ mod tests {
 
     fn pin(domain: &str, outbound: Outbound) -> PinnedRoute {
         PinnedRoute {
-            target: DirectTarget::Domain(domain.into()),
+            target: DirectTarget::parse(domain).expect("valid test pin"),
             outbound,
             list_id: None,
             resolved_ips: vec![],
@@ -2066,6 +2108,47 @@ mod tests {
             );
         }
         assert!(generated.yaml.contains(&match_needle(&app)));
+    }
+
+    #[test]
+    fn site_patterns_route_consistently_on_every_platform() {
+        let mut app = AppConfig::default();
+        app.mihomo.direct_dns_preset = iran_split_config::DirectDnsPreset::Mokhaberat;
+        let client = Outbound::client(app.clients[0].id);
+        let group = app.clients[0].group_name();
+        let pinned = RoutePinsDocument {
+            pins: vec![
+                pin(r"regex:^(?:api|cdn)\d+\.top$", client),
+                pin("*.top", Outbound::Direct),
+                pin("example.top", client),
+                pin("*.shop.top", client),
+            ],
+            ..RoutePinsDocument::default()
+        };
+        for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
+            let config = generate_config(&app, platform, &paths(), &pinned).expect("config");
+            let yaml: Value = serde_yaml::from_str(&config.yaml).expect("yaml");
+            let rules = yaml["rules"].as_array().expect("rules");
+            let ordered = [
+                format!("DOMAIN-SUFFIX,example.top,{group}"),
+                format!(r"DOMAIN-REGEX,^.+\.shop\.top$,{group}"),
+                r"DOMAIN-REGEX,^.+\.top$,DIRECT".into(),
+                format!(r"DOMAIN-REGEX,^(?:api|cdn)\d+\.top$,{group}"),
+                "RULE-SET,iran-domains,DIRECT".into(),
+            ]
+            .map(|rule| rules.iter().position(|r| r == &rule).expect("missing rule"));
+            assert!(ordered.windows(2).all(|w| w[0] < w[1]));
+            assert_eq!(
+                yaml["rule-providers"]["custom-direct-patterns"]["payload"],
+                serde_json::json!([r"DOMAIN-REGEX,^.+\.top$"])
+            );
+            assert!(yaml["dns"]["fake-ip-filter"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "rule-set:custom-direct-patterns"));
+            assert!(yaml["dns"]["nameserver-policy"]["rule-set:custom-direct-patterns"].is_array());
+        }
     }
 
     #[test]
@@ -2480,6 +2563,17 @@ mod tests {
 
     #[test]
     fn pin_matches_connection_covers_subdomains_and_ips() {
+        assert!(pin_matches_connection("*.top", "cdn.a.top.", ""));
+        assert!(!pin_matches_connection("*.top", "a.top.example", ""));
+        let regex = r"regex:^api\D+\.org$";
+        let hosts = iran_split_rules::rebind_hosts_for_pin(regex);
+        assert!(pin_matches_connection(&hosts[0], "apiabc.org", ""));
+        assert!(!pin_matches_connection(&hosts[0], "api123.org", ""));
+        assert!(!pin_matches_connection(
+            "regex:.+",
+            "203.0.113.5",
+            "203.0.113.5"
+        ));
         assert!(pin_matches_connection(
             "google.com",
             "google.com",
@@ -2741,8 +2835,21 @@ mod tests {
             std::fs::write(generation.path().join(name), "").expect("client provider");
         }
 
-        let generated = generate_config(&app, platform, &paths(), &RoutePinsDocument::default())
-            .expect("config");
+        let pinned = RoutePinsDocument {
+            pins: vec![
+                pin("*.top", Outbound::Direct),
+                pin(
+                    r"regex:^(?:api|cdn)\d{1,3}\.example\.org$",
+                    Outbound::Direct,
+                ),
+                pin(
+                    r"regex:^shop[0-9]+\.example\.org$",
+                    Outbound::client(app.clients[0].id),
+                ),
+            ],
+            ..RoutePinsDocument::default()
+        };
+        let generated = generate_config(&app, platform, &paths(), &pinned).expect("config");
         let config_path = generation.path().join("config.yaml");
         std::fs::write(&config_path, generated.yaml.as_bytes()).expect("config yaml");
 

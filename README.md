@@ -267,8 +267,12 @@ tag publishes them together with signed updater metadata (`latest.json`).
 AppImage and NSIS can self-update; `.deb` remains download/open.
 
 **Can I add my own DIRECT sites?**
-Yes. **Direct rules** stores extra domains and IPs. They take precedence over
-the Iran lists.
+Yes. In **Paste a site**, enter a domain, IP, URL or pattern, choose DIRECT
+or a client, and select **Add**. Use `*.top` for all sites ending in `.top`,
+or `regex:^api[0-9]+\.example\.org$` for names such as `api12.example.org`.
+Patterns match hostnames, ignoring case. Ordinary domain pins take priority,
+followed by wildcard suffixes, regular expressions and the bundled lists.
+Test a specific hostname in **Troubleshoot → Test**.
 
 **Where does the version number come from?**
 The `version` file in the repository root. Installers, the UI, and Cargo

@@ -34,6 +34,7 @@ import type {
   RunningApplications,
 } from "./models";
 import { validateDirectDns } from "../lib/directDns";
+import { validSiteInput } from "../lib/host";
 import { sanitizeDefaultRoute } from "../lib/clients";
 import { MOCK_HIDDIFY_ID, outboundFromKey } from "../lib/outbound";
 
@@ -443,10 +444,18 @@ function iranCidrMatch(value: string): string | undefined {
   return undefined;
 }
 
-function canonicalTarget(input: string): {
-  kind: "ip" | "domain";
-  value: string;
-} {
+function canonicalTarget(input: string): PinnedRoute["target"] {
+  if (input.startsWith("regex:") || input.includes("*")) {
+    if (!validSiteInput(input)) throw new Error("invalid domain pattern");
+    if (input.startsWith("regex:")) {
+      return {
+        kind: "pattern",
+        value: input.replace(/^regex:\(\?i\)/, "regex:"),
+      };
+    }
+    const host = new URL("https://x." + input.slice(2)).hostname;
+    return { kind: "pattern", value: "*" + host.slice(1).replace(/\.$/, "") };
+  }
   const value = input.trim().toLowerCase().replace(/\.$/u, "");
   if (/^\d{1,3}(\.\d{1,3}){3}$/u.test(value) || value.includes(":")) {
     return { kind: "ip", value };
@@ -464,8 +473,11 @@ function canonicalTarget(input: string): {
   return { kind: "domain", value: labels.join(".") };
 }
 
-function pinSpecificity(pin: string): number {
-  return pin.split(".").length;
+function pinSpecificity(pin: PinnedRoute["target"]): number {
+  if (pin.kind === "pattern") {
+    return pin.value.startsWith("*.") ? pin.value.split(".").length : 0;
+  }
+  return 256 + pin.value.split(".").length;
 }
 
 function bestPinMatch(
@@ -477,7 +489,9 @@ function bestPinMatch(
     if (!pinMatchesHost(item, target)) continue;
     if (
       !best ||
-      pinSpecificity(item.target.value) > pinSpecificity(best.target.value)
+      pinSpecificity(item.target) > pinSpecificity(best.target) ||
+      (pinSpecificity(item.target) === pinSpecificity(best.target) &&
+        item.target.value < best.target.value)
     ) {
       best = item;
     }
@@ -492,6 +506,13 @@ function domainMatchesPin(host: string, pin: string): boolean {
 function pinMatchesHost(item: PinnedRoute, host: string): boolean {
   if (item.target.kind === "ip") {
     return item.target.value === host;
+  }
+  if (item.target.kind === "pattern") {
+    if (host.includes(":") || ipToInt(host) !== null) return false;
+    const { value } = item.target;
+    return value.startsWith("*.")
+      ? host.endsWith(value.slice(1))
+      : new RegExp(value.slice(6), "iu").test(host);
   }
   return domainMatchesPin(host, item.target.value);
 }
@@ -1507,9 +1528,9 @@ export const mockApi = {
       return route(target, { kind: "direct" }, "private_or_local", target);
     }
     const enabled = enabledClientIds();
-    // Longest matching pin wins across lists and outbounds.
+    // Ordinary domains precede wildcard suffixes and regular expressions.
     const pin = bestPinMatch(
-      target,
+      target.toLowerCase().replace(/\.$/, ""),
       directRules.pins.filter(
         (item) =>
           item.outbound.kind === "direct" ||

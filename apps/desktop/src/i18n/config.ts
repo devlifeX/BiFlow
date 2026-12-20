@@ -64,7 +64,10 @@ const resources = {
         },
         addSite: {
           label: "Site or IP",
-          placeholder: "Paste a site, like digikala.com",
+          placeholder: "Paste a site, *.top or regex:…",
+          help: "Use *.top for all sites ending in .top or regex:^api\\d+\\.example\\.org$ for numbered API hosts. Matches ignore case. Existing domain pins take priority.",
+          invalid:
+            "Enter a site, IP, wildcard like *.top or a valid domain regex.",
           routeLabel: "Send through",
           add: "Add",
           added: "{{host}} → {{route}}",
@@ -497,7 +500,10 @@ const resources = {
         },
         addSite: {
           label: "سایت یا IP",
-          placeholder: "آدرس سایت، مثل digikala.com",
+          placeholder: "آدرس سایت، ⁦*.top⁩ یا ⁦regex:…⁩",
+          help: "برای همهٔ سایت‌های با پسوند ⁦.top⁩ از ⁦*.top⁩ و برای نام‌های شماره‌دار از ⁦regex:^api\\d+\\.example\\.org$⁩ استفاده کنید. حروف بزرگ و کوچک یکسان‌اند. قوانین دامنهٔ مشخص اولویت دارند.",
+          invalid:
+            "سایت، IP، الگویی مثل ⁦*.top⁩ یا رجکس معتبر برای نام دامنه وارد کنید.",
           routeLabel: "ارسال از",
           add: "افزودن",
           added: "{{host}} ← {{route}}",

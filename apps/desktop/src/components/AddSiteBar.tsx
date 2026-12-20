@@ -1,18 +1,18 @@
-import { Globe, LoaderCircle, Plus } from "lucide-react";
+import { LoaderCircle, Plus } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { enabledClients } from "../lib/clients";
-import { extractHost } from "../lib/host";
+import { siteInput, validSiteInput } from "../lib/host";
 import { presetById, type PresetId } from "../lib/presets";
 import { useAppStore } from "../store/app";
+import { InfoTip } from "./ui/InfoTip";
 
 /**
  * The everyday task in one line: paste a site, pick where it goes, add.
- * Pins the registrable host (a pasted URL is reduced first) and confirms
- * with a toast instead of a paragraph.
+ * Preserve patterns and reduce pasted URLs to the host.
  */
 export function AddSiteBar() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const settings = useAppStore((state) => state.settings);
   const rules = useAppStore((state) => state.rules);
   const pinRoute = useAppStore((state) => state.pinRoute);
@@ -44,9 +44,10 @@ export function AddSiteBar() {
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    const host = extractHost(input);
-    if (!host) {
+    const host = siteInput(input);
+    if (!validSiteInput(host)) {
       setInvalid(true);
+      showToast(t("ui.addSite.invalid"), "danger");
       return;
     }
     setBusy(true);
@@ -67,12 +68,13 @@ export function AddSiteBar() {
       className="flex flex-col gap-2 rounded-2xl border border-ink/10 bg-surface p-2 shadow-sm sm:flex-row sm:items-center"
     >
       <div className="relative min-w-0 flex-1">
-        <Globe
-          size={17}
-          aria-hidden
-          className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-muted"
-        />
+        <div className="absolute start-3 top-1/2 flex -translate-y-1/2">
+          <InfoTip text={t("ui.addSite.help")} />
+        </div>
         <input
+          dir={input ? "auto" : undefined}
+          spellCheck={false}
+          autoCapitalize="none"
           value={input}
           onChange={(event) => {
             setInput(event.target.value);
@@ -81,7 +83,7 @@ export function AddSiteBar() {
           aria-label={t("ui.addSite.label")}
           aria-invalid={invalid}
           placeholder={t("ui.addSite.placeholder")}
-          className={`w-full rounded-xl bg-canvas ps-9 ${
+          className={`w-full rounded-xl bg-canvas ${i18n.dir() === "rtl" ? "pr-9" : "pl-9"} ${
             invalid ? "border-danger" : "border-ink/10"
           }`}
         />

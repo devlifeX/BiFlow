@@ -37,7 +37,9 @@ rule has to change, update this file in the same commit.
   full-width row; they open by themselves only when a component is in
   error or unavailable.
 - The add-site bar (`AddSiteBar`) is on Home, Basic, and Routing › Sites:
-  paste anything, `extractHost` reduces it, a segmented Direct/client
+  `siteInput` preserves domain patterns and uses `extractHost` for URLs.
+  Show wildcard and regex examples in the input and its info tip. Keep
+  patterns readable left to right in both languages. A segmented Direct/client
   choice (a select past three options) defaults to the default client.
 
 ## Motion

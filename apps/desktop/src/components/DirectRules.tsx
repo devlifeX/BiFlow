@@ -70,7 +70,7 @@ export function DirectRules({ rules }: { rules: DirectRulesDocument }) {
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
     const rows: PinnedRow[] = rules.pins
-      .filter((rule) => rule.target.value.includes(needle))
+      .filter((rule) => rule.target.value.toLowerCase().includes(needle))
       .map((rule) => ({ rule }));
     return sortRows(rows, sort, PINNED_SORT_ACCESSORS);
   }, [rules.pins, search, sort]);
@@ -252,7 +252,7 @@ export function DirectRules({ rules }: { rules: DirectRulesDocument }) {
                           className={`hover:bg-canvas/60 ${disabledClient ? "opacity-50" : ""}`}
                         >
                           <td className="px-3 py-2 font-medium break-all">
-                            {rule.target.value}
+                            <bdi dir="ltr">{rule.target.value}</bdi>
                           </td>
                           <td className="px-3 py-2 font-mono text-xs text-muted">
                             {rule.target.kind.toUpperCase()}
@@ -281,16 +281,18 @@ export function DirectRules({ rules }: { rules: DirectRulesDocument }) {
                           </td>
                           <td className="px-3 py-2">
                             <div className="flex gap-1.5">
-                              <button
-                                type="button"
-                                disabled={testing}
-                                onClick={() => void test(rule.target.value)}
-                                className="rounded-lg border border-ink/15 p-1.5 text-muted hover:text-brand"
-                                title={`Test route for ${rule.target.value}`}
-                                aria-label={`Test route for ${rule.target.value}`}
-                              >
-                                <Route size={16} aria-hidden />
-                              </button>
+                              {rule.target.kind !== "pattern" && (
+                                <button
+                                  type="button"
+                                  disabled={testing}
+                                  onClick={() => void test(rule.target.value)}
+                                  className="rounded-lg border border-ink/15 p-1.5 text-muted hover:text-brand"
+                                  title={`Test route for ${rule.target.value}`}
+                                  aria-label={`Test route for ${rule.target.value}`}
+                                >
+                                  <Route size={16} aria-hidden />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={actionPending}
@@ -729,7 +731,9 @@ function RuleListCard({
               key={`${pin.target.kind}:${pin.target.value}`}
               className="inline-flex items-center gap-1.5 rounded-md bg-canvas px-2 py-0.5 text-xs"
             >
-              <span className="break-all">{pin.target.value}</span>
+              <bdi dir="ltr" className="break-all">
+                {pin.target.value}
+              </bdi>
               <button
                 type="button"
                 disabled={actionPending}

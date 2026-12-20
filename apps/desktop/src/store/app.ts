@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { desktop } from "../api/desktop";
-import { extractHost } from "../lib/host";
+import { siteInput } from "../lib/host";
 import { missingConnectRequirements } from "../lib/connectRequirements";
 import {
   failedSideTunnelClients,
@@ -367,7 +367,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   addRule: async (input) => {
     const rules = get().rules;
     if (!rules) return;
-    const host = extractHost(input);
+    const host = siteInput(input);
     if (!host) return;
     set({ actionPending: true, error: null });
     try {
@@ -381,7 +381,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   pinRoute: async (input, outbound) => {
     const rules = get().rules;
     if (!rules) return;
-    const host = extractHost(input);
+    const host = siteInput(input);
     if (!host) return;
     set({ actionPending: true, error: null });
     try {
@@ -478,7 +478,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   pinToList: async (input, listId) => {
     const rules = get().rules;
     if (!rules) return;
-    const host = extractHost(input);
+    const host = siteInput(input);
     if (!host) return;
     set({ actionPending: true, error: null });
     try {

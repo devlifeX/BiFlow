@@ -2217,6 +2217,8 @@ fn split_pins(document: &RoutePinsDocument, outbound: Outbound) -> (Vec<String>,
         match &pin.target {
             DirectTarget::Domain(domain) => domains.push(format!("+.{domain}")),
             DirectTarget::Ip(address) => ips.push(host_cidr(*address)),
+            // Patterns use inline Mihomo rules and a classical DNS provider.
+            DirectTarget::Pattern(_) => {}
         }
     }
     domains.sort();
