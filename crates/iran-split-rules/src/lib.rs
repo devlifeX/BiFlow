@@ -1,6 +1,9 @@
 mod canonical;
 mod cloud;
 mod google_search;
+mod pattern;
+
+pub use pattern::SitePattern;
 
 use async_trait::async_trait;
 use ipnet::IpNet;
@@ -51,17 +54,34 @@ pub enum RuleError {
 pub enum DirectTarget {
     Domain(String),
     Ip(IpAddr),
+    Pattern(SitePattern),
 }
 
 impl DirectTarget {
-    /// Parses an exact domain or IP address into a direct-routing target.
+    /// Parses a domain, pattern or IP address into a direct-routing target.
     ///
     /// # Errors
     ///
-    /// Returns [`RuleError::InvalidRule`] when the input is not a valid IP
-    /// address or normalized domain.
+    /// Returns [`RuleError::InvalidRule`] for malformed hosts or patterns.
     pub fn parse(input: &str) -> Result<Self, RuleError> {
+        let input = input.trim();
+        if input.starts_with("*.") || input.starts_with("regex:") {
+            return SitePattern::try_from(input.to_owned()).map(Self::Pattern);
+        }
         canonical_target(input)
+    }
+
+    /// Shared precedence for the route tester and the live rules. Exact
+    /// domain pins come first, then wildcard suffixes, then regexes.
+    #[must_use]
+    pub fn domain_order(&self) -> (u8, std::cmp::Reverse<usize>, &str) {
+        let (rank, name) = match self {
+            Self::Domain(domain) => (0, domain.as_str()),
+            Self::Pattern(pattern) if pattern.value().starts_with("*.") => (1, pattern.value()),
+            Self::Pattern(pattern) => return (2, std::cmp::Reverse(0), pattern.value()),
+            Self::Ip(_) => return (3, std::cmp::Reverse(0), ""),
+        };
+        (rank, std::cmp::Reverse(domain_specificity(name)), name)
     }
 
     #[must_use]
@@ -69,6 +89,7 @@ impl DirectTarget {
         match self {
             Self::Domain(domain) => domain.clone(),
             Self::Ip(address) => address.to_string(),
+            Self::Pattern(pattern) => pattern.value().to_owned(),
         }
     }
 }
@@ -551,7 +572,7 @@ impl RuleManager {
         self.pin(input, Outbound::Direct, expected_revision).await
     }
 
-    /// Pins an exact domain or IP to one outbound.
+    /// Pins a domain, pattern or IP to one outbound.
     ///
     /// A host belongs to at most one user list, so pinning it to an outbound
     /// drops any pin it had on the other one.
@@ -629,7 +650,7 @@ impl RuleManager {
             reject_pin_address(*address, policy)?;
         }
         let resolved_ips = match &target {
-            DirectTarget::Domain(_) => Vec::new(),
+            DirectTarget::Domain(_) | DirectTarget::Pattern(_) => Vec::new(),
             DirectTarget::Ip(address) => vec![*address],
         };
         let mut current = self.document.lock().await;
@@ -801,7 +822,7 @@ impl RuleManager {
         self.publish_and_replace(&mut current, document)
     }
 
-    /// Removes an exact domain or IP pin from whichever list holds it.
+    /// Removes a domain, pattern or IP pin from whichever list holds it.
     ///
     /// # Errors
     ///
@@ -838,7 +859,7 @@ impl RuleManager {
                 .iter()
                 .filter_map(|rule| match &rule.target {
                     DirectTarget::Domain(domain) => Some(domain.clone()),
-                    DirectTarget::Ip(_) => None,
+                    DirectTarget::Ip(_) | DirectTarget::Pattern(_) => None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -1009,7 +1030,7 @@ fn merge_canonical_pins(pins: Vec<PinnedRoute>) -> Vec<PinnedRoute> {
             DirectTarget::Domain(domain) => {
                 canonical_target(domain).unwrap_or_else(|_| pin.target.clone())
             }
-            DirectTarget::Ip(_) => pin.target.clone(),
+            DirectTarget::Ip(_) | DirectTarget::Pattern(_) => pin.target.clone(),
         };
         if let Some(existing) = merged.iter_mut().find(|item| item.target == target) {
             existing.outbound = pin.outbound;
@@ -1189,9 +1210,9 @@ pub struct RouteDecision {
 
 #[derive(Debug, Clone, Default)]
 pub struct RuleSet {
-    client_domains: HashMap<ClientId, HashSet<String>>,
+    domain_pins: Vec<(DirectTarget, Outbound)>,
     client_ips: HashMap<ClientId, HashSet<IpAddr>>,
-    custom_domains: HashSet<String>,
+
     custom_ips: HashSet<IpAddr>,
     iran_domains: HashSet<String>,
     business_domains: HashSet<String>,
@@ -1222,34 +1243,26 @@ impl RuleSet {
             ..Self::default()
         };
         for pin in &custom.pins {
-            match pin.outbound {
-                Outbound::Direct => match &pin.target {
-                    DirectTarget::Domain(domain) => {
-                        set.custom_domains.insert(domain.clone());
+            if let Outbound::Client { client_id } = pin.outbound {
+                if !enabled_clients.contains(&client_id) {
+                    continue;
+                }
+            }
+            if let DirectTarget::Ip(address) = pin.target {
+                match pin.outbound {
+                    Outbound::Direct => {
+                        set.custom_ips.insert(address);
                     }
-                    DirectTarget::Ip(address) => {
-                        set.custom_ips.insert(*address);
-                    }
-                },
-                Outbound::Client { client_id } if enabled_clients.contains(&client_id) => {
-                    match &pin.target {
-                        DirectTarget::Domain(domain) => {
-                            set.client_domains
-                                .entry(client_id)
-                                .or_default()
-                                .insert(domain.clone());
-                        }
-                        DirectTarget::Ip(address) => {
-                            set.client_ips
-                                .entry(client_id)
-                                .or_default()
-                                .insert(*address);
-                        }
+                    Outbound::Client { client_id } => {
+                        set.client_ips.entry(client_id).or_default().insert(address);
                     }
                 }
-                Outbound::Client { .. } => {}
+            } else {
+                set.domain_pins.push((pin.target.clone(), pin.outbound));
             }
         }
+        set.domain_pins
+            .sort_by(|a, b| a.0.domain_order().cmp(&b.0.domain_order()));
         set
     }
 
@@ -1301,24 +1314,14 @@ impl RuleSet {
     }
 
     fn best_pin_match(&self, domain: &str) -> Option<(Outbound, String)> {
-        let mut best: Option<(usize, Outbound, String)> = None;
-        let mut consider = |outbound: Outbound, pin: &str| {
-            if domain_matches_pin(domain, pin) {
-                let score = domain_specificity(pin);
-                if best.as_ref().is_none_or(|(current, _, _)| score > *current) {
-                    best = Some((score, outbound, pin.to_owned()));
-                }
-            }
-        };
-        for (client_id, pins) in &self.client_domains {
-            for pin in pins {
-                consider(Outbound::client(*client_id), pin);
-            }
-        }
-        for pin in &self.custom_domains {
-            consider(Outbound::Direct, pin);
-        }
-        best.map(|(_, outbound, pin)| (outbound, pin))
+        self.domain_pins.iter().find_map(|(target, outbound)| {
+            let matches = match target {
+                DirectTarget::Domain(pin) => domain_matches_pin(domain, pin),
+                DirectTarget::Pattern(pattern) => pattern.matches(domain),
+                DirectTarget::Ip(_) => false,
+            };
+            matches.then(|| (*outbound, target.display_value()))
+        })
     }
 
     fn decide_ip(&self, address: IpAddr) -> RouteDecision {
@@ -1405,6 +1408,110 @@ mod tests {
         );
         assert!(normalize_domain("https://example.com/path").is_err());
         assert!(normalize_domain("*.example.com").is_err());
+    }
+
+    #[test]
+    fn patterns_reject_invalid_suffixes_and_unsafe_or_empty_regexes() {
+        for input in [
+            "top",
+            "*.",
+            "*.*.top",
+            "*.127.0.0.1",
+            "a*.top",
+            "regex:",
+            "regex:[",
+            "regex:.*",
+            "regex:a,REJECT",
+            "regex:^(a+)+b$",
+            "regex:(?:a|aa)*b",
+            "regex:a\nb",
+            "regex:(?=a)",
+            "regex:(?P<x>a)",
+        ] {
+            assert!(DirectTarget::parse(input).is_err(), "{input}");
+        }
+        assert!(serde_json::from_str::<DirectTarget>(
+            r#"{"kind":"pattern","value":"regex:a,DIRECT"}"#
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn patterns_survive_reload_and_move_without_dns_or_duplicate_pins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rules.json");
+        let manager = RuleManager::load(&path, Arc::new(FixedResolver)).expect("manager");
+        let regex = r"regex:^(?:api|cdn)\d+\.example\.org$";
+        let wildcard = manager.add("*.TOP.", 0).await.expect("wildcard");
+        assert_eq!(wildcard.pins[0].target.display_value(), "*.top");
+        let next = manager
+            .pin(regex, test_outbound(), wildcard.revision)
+            .await
+            .expect("regex");
+        let doc = manager.refresh().await.expect("refresh");
+        assert!(doc.pins.iter().all(|p| p.resolved_ips.is_empty()));
+        assert_eq!(doc.revision, next.revision + 1);
+        let loaded = RuleManager::load(&path, Arc::new(FixedResolver)).expect("reload");
+        let restored = loaded.list().await;
+        assert_eq!(restored, doc);
+        let rules = iran_rule_set(&restored);
+        for host in ["a.top", "a.b.top"] {
+            assert_eq!(rules.decide(host).unwrap().outbound, Outbound::Direct);
+        }
+        for host in ["a.notop", "a.top.example", "api.example.org"] {
+            assert_eq!(
+                rules.decide(host).unwrap().reason,
+                DecisionReason::DefaultProxy
+            );
+        }
+        let decision = rules.decide("API22.EXAMPLE.ORG").unwrap();
+        assert_eq!(decision.reason, DecisionReason::VpnRule);
+        assert_eq!(decision.matched_rule.as_deref(), Some(regex));
+        let disabled =
+            RuleSet::from_sources(&restored, [], [], [], Outbound::Direct, &HashSet::new());
+        assert_eq!(
+            disabled.decide("api22.example.org").unwrap().reason,
+            DecisionReason::DefaultProxy
+        );
+        let moved = loaded.add(regex, doc.revision).await.expect("move");
+        assert_eq!(moved.pins.len(), 2);
+        assert_eq!(
+            iran_rule_set(&moved)
+                .decide("cdn1.example.org")
+                .unwrap()
+                .outbound,
+            Outbound::Direct
+        );
+        let removed = loaded.remove(regex, moved.revision).await.expect("remove");
+        assert_eq!(removed.pins.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ordinary_pins_win_before_wildcards_then_regexes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = RuleManager::load(dir.path().join("rules.json"), Arc::new(FixedResolver))
+            .expect("manager");
+        let a = manager.add("*.top", 0).await.unwrap();
+        let b = manager
+            .pin("*.shop.top", test_outbound(), a.revision)
+            .await
+            .unwrap();
+        let c = manager.add("api.shop.top", b.revision).await.unwrap();
+        let d = manager
+            .pin(r"regex:\.top$", test_outbound(), c.revision)
+            .await
+            .unwrap();
+        let set = iran_rule_set(&d);
+        for (host, matched) in [
+            ("api.shop.top", "api.shop.top"),
+            ("www.shop.top", "*.shop.top"),
+            ("shop.top", "*.top"),
+        ] {
+            assert_eq!(
+                set.decide(host).unwrap().matched_rule.as_deref(),
+                Some(matched)
+            );
+        }
     }
 
     #[test]
@@ -1908,7 +2015,7 @@ mod tests {
             .iter()
             .filter_map(|pin| match &pin.target {
                 DirectTarget::Domain(domain) => Some(domain.as_str()),
-                DirectTarget::Ip(_) => None,
+                DirectTarget::Ip(_) | DirectTarget::Pattern(_) => None,
             })
             .collect();
         assert!(names.contains(&"google.com"));

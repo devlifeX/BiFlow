@@ -227,6 +227,38 @@ test.describe("primary BiFlow flows", () => {
     ).toBeVisible();
   });
 
+  test("adds, reroutes and removes wildcard and regex site pins", async ({
+    page,
+  }) => {
+    await openFresh(page);
+    await addSite(page, "*.top", "DIRECT");
+    const recent = page.getByRole("region", { name: "Your sites" });
+    await expect(recent.getByText("*.top", { exact: true })).toBeVisible();
+    const regex = "regex:^(?:api|cdn)\\d+\\.example\\.org$";
+    await addSite(page, regex, "Hiddify");
+    const row = recent.getByRole("listitem").filter({ hasText: regex });
+    await row.getByRole("combobox").selectOption("direct");
+    await expect(row.getByRole("combobox")).toHaveValue("direct");
+    await goTo(page, "Routing", "Sites");
+    for (const value of [regex, "*.top"]) {
+      const cell = page.getByRole("cell", { name: value, exact: true });
+      await expect(cell).toHaveCount(1);
+      await expect(
+        page.getByRole("button", { name: "Test route for " + value }),
+      ).toHaveCount(0);
+      await page
+        .getByRole("button", { name: "Remove " + value, exact: true })
+        .click();
+      await expect(cell).toHaveCount(0);
+    }
+    await addSite(page, "regex:[", "DIRECT");
+    await expect(page.getByLabel("Site or IP")).toHaveAttribute(
+      "aria-invalid",
+      "true",
+    );
+    await expect(page.getByLabel("Site or IP")).toHaveValue("regex:[");
+  });
+
   test("adds a site from Basic mode without switching to Advanced", async ({
     page,
   }) => {

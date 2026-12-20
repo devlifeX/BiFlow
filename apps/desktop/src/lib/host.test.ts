@@ -1,5 +1,41 @@
 import { describe, expect, it } from "vitest";
-import { extractHost } from "./host";
+import { extractHost, siteInput, validSiteInput } from "./host";
+
+describe("siteInput", () => {
+  it("preserves escapes, groups, case and anchors through repeated edits", () => {
+    const source = "^(?:api|cdn)\\D+\\.example\\.org$";
+    for (const input of [source, "regex:" + source, "/" + source + "/i"]) {
+      const value = siteInput(input);
+      expect(value).toBe("regex:" + source);
+      expect(siteInput(value)).toBe(value);
+      expect(validSiteInput(value)).toBe(true);
+    }
+    expect(siteInput(" *.TOP. ")).toBe("*.top");
+    expect(siteInput(".*\\.top$")).toBe("regex:.*\\.top$");
+    expect(validSiteInput("regex:^api\\d{1,3}\\.example$")).toBe(true);
+    expect(siteInput("//EXAMPLE.org/path/")).toBe("example.org");
+    expect(siteInput("https://example.org/?search=*.top")).toBe("example.org");
+  });
+
+  it("rejects broken patterns and rule separators", () => {
+    for (const input of [
+      "*.",
+      "*.*.top",
+      "a*.top",
+      "*.127.0.0.1",
+      "regex:",
+      "regex:(",
+      "regex:.*",
+      "regex:a,REJECT",
+      "regex:^(a+)+b$",
+      "regex:(?:a|aa)*b",
+      "regex:(?=a)",
+      "/foo/g",
+    ]) {
+      expect(validSiteInput(siteInput(input)), input).toBe(false);
+    }
+  });
+});
 
 describe("extractHost", () => {
   it("reduces a full URL to its host", () => {

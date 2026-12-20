@@ -204,7 +204,7 @@ export interface ValidationIssue {
 }
 
 export interface DirectTarget {
-  kind: "domain" | "ip";
+  kind: "domain" | "ip" | "pattern";
   value: string;
 }
 

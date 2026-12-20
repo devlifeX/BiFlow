@@ -148,3 +148,4 @@ Keep this index current. Add a new ADR for each non-obvious change, or update th
 | [0142](./0142-recover-unreadable-settings.md)                  | Open the app when the settings file is unreadable                   | Accepted   |
 | [0143](./0143-log-poll-transitions.md)                         | Log a poll only when its outcome changes                            | Accepted   |
 | [0144](./0144-complete-failed-and-overlapping-operations.md)   | Finish what a failed or overlapping operation started               | Accepted   |
+| [0145](./0145-site-patterns.md)                                | Route wildcard suffixes and regular expressions by hostname         | Accepted   |

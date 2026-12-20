@@ -14,6 +14,7 @@ ipnet.workspace = true
 iran-split-config = { path = "../iran-split-config" }
 jiff.workspace = true
 psl.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

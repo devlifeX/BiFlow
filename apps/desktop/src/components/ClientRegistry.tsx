@@ -412,7 +412,7 @@ function ClientCard({
     () => presetById(client.preset as PresetId),
     [client.preset],
   );
-  const domainCount = pins.filter((pin) => pin.target.kind === "domain").length;
+  const domainCount = pins.filter((pin) => pin.target.kind !== "ip").length;
   const ipCount = pins.length - domainCount;
   // Side tunnels need a system binary the app cannot ship; surface a
   // per-platform download link when it is missing.
@@ -747,7 +747,9 @@ function ClientCard({
               key={pin.target.value}
               className="flex items-center justify-between gap-2 text-sm"
             >
-              <span className="break-all">{pin.target.value}</span>
+              <bdi dir="ltr" className="break-all">
+                {pin.target.value}
+              </bdi>
               <button
                 type="button"
                 onClick={() => onRemovePin(pin.target.value)}

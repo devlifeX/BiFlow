@@ -20,6 +20,9 @@ pub fn expands_google_search_companions(domain: &str) -> bool {
 /// reconnect on the new outbound. Does not log the pin.
 #[must_use]
 pub fn rebind_hosts_for_pin(pin: &str) -> Vec<String> {
+    if pin.trim().starts_with("regex:") {
+        return vec![pin.trim().to_owned()];
+    }
     let pin = pin.trim().trim_end_matches('.').to_ascii_lowercase();
     if pin.is_empty() {
         return Vec::new();

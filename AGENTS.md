@@ -72,6 +72,20 @@ If a required command fails or emits a warning from project code, fix it in the 
 
 ## Lessons
 
+- A fresh checkout of 6.3.1 still locks `serde_json` 1.0.151. The advisory
+  gate requires at least 1.0.157 for RUSTSEC-2026-0649, 0650 and 0659.
+  Use a targeted Cargo update and keep the advisory checks enabled.
+
+- Finish formatting frontend files before starting Playwright. Vite reloads
+  the page on a formatter write, which can reset a running test to Home and
+  detach its active control. Rerun the suite with stable sources.
+
+- Applying URL extraction to a regex can silently pin a different site.
+  Preserve escapes at both the form and store boundaries. Serialize the
+  validated pattern as a string and deserialize with `try_from` because Serde
+  rejects combining `transparent` and `try_from`. Verify the saved spelling,
+  live connection matching and the vendored Mihomo parser (ADR 0145).
+
 - Use a platform-native Hiddify path in dependency status fixtures and assert
   which file was selected. A Linux AppImage fixture on macOS only passed when
   a real Hiddify app was installed on the developer's host (ADR 0141).

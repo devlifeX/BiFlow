@@ -1555,6 +1555,16 @@ async fn remove_application_route(
     .await
 }
 
+fn pin_input_kind(input: &str) -> &'static str {
+    if input.starts_with("*.") || input.starts_with("regex:") {
+        "pattern"
+    } else if input.parse::<std::net::IpAddr>().is_ok() {
+        "ip"
+    } else {
+        "domain"
+    }
+}
+
 #[tauri::command]
 async fn pin_route(
     input: String,
@@ -1569,11 +1579,7 @@ async fn pin_route(
         info!(
             expected_revision,
             outbound = ?outbound,
-            input_kind = if input.parse::<std::net::IpAddr>().is_ok() {
-                "ip"
-            } else {
-                "domain"
-            },
+            input_kind = pin_input_kind(&input),
             "pinning a host to one outbound without logging its value"
         );
         let previous = services.rules.list().await;
@@ -1595,11 +1601,7 @@ async fn add_direct_rule(
     diagnostics::trace_action("rules", "tauri_command", "add_direct_rule", async move {
         info!(
             expected_revision,
-            input_kind = if input.parse::<std::net::IpAddr>().is_ok() {
-                "ip"
-            } else {
-                "domain"
-            },
+            input_kind = pin_input_kind(&input),
             "adding direct rule without logging its value"
         );
         let services = services(&app)?;
@@ -1764,11 +1766,7 @@ async fn pin_to_rule_list(
         let policy = pin_policy_for(services, outbound)?;
         info!(
             expected_revision,
-            input_kind = if input.parse::<std::net::IpAddr>().is_ok() {
-                "ip"
-            } else {
-                "domain"
-            },
+            input_kind = pin_input_kind(&input),
             "pinning a host into a named list without logging its value"
         );
         let previous = services.rules.list().await;
@@ -1812,7 +1810,8 @@ async fn check_rule_list(list_id: String, app: AppHandle) -> Result<Vec<ListChec
             .into_iter()
             .filter_map(|pin| match &pin.target {
                 iran_split_rules::DirectTarget::Domain(domain) => Some(domain.clone()),
-                iran_split_rules::DirectTarget::Ip(_) => None,
+                iran_split_rules::DirectTarget::Ip(_)
+                | iran_split_rules::DirectTarget::Pattern(_) => None,
             })
             .take(3)
             .collect();

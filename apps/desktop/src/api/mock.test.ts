@@ -54,6 +54,29 @@ describe("mock transport", () => {
     });
   });
 
+  it("applies patterns to domains and keeps concrete pins ahead of them", async () => {
+    const regex = "regex:^(?:cdn|api)\\d+\\.(?:top|org)$";
+    const a = await mockApi.pinRoute(regex, MOCK_HIDDIFY_ID, 1);
+    const b = await mockApi.addRule("*.top", a.revision);
+    const c = await mockApi.pinRoute("api1.top", MOCK_HIDDIFY_ID, b.revision);
+    for (const [host, expected] of [
+      ["cdn2.org", regex],
+      ["cdn2.top", "*.top"],
+      ["a.b.top", "*.top"],
+      ["api1.top", "api1.top"],
+      ["a.top.org", "MATCH"],
+      ["a.notop", "MATCH"],
+    ] as const) {
+      expect((await mockApi.testRoute(host)).matched_rule).toBe(expected);
+    }
+    await expect(mockApi.addRule("regex:[", c.revision)).rejects.toThrow();
+    const moved = await mockApi.addRule(regex, c.revision);
+    expect(moved.pins.filter((p) => p.target.value === regex)).toHaveLength(1);
+    expect((await mockApi.testRoute("cdn2.org")).outbound.kind).toBe("direct");
+    await mockApi.removeRule(regex, moved.revision);
+    expect((await mockApi.testRoute("cdn2.org")).matched_rule).toBe("MATCH");
+  });
+
   it("keeps subdomain pins exact and the longest match wins", async () => {
     // Root pin stays DIRECT and covers every subdomain.
     const first = await mockApi.addRule("google.com", 1);

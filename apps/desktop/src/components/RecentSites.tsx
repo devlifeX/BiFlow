@@ -68,7 +68,7 @@ export function RecentSites() {
                   style={color ? { backgroundColor: color } : undefined}
                 />
                 <span className="min-w-0 flex-1 truncate text-sm font-medium">
-                  {pin.target.value}
+                  <bdi dir="ltr">{pin.target.value}</bdi>
                 </span>
                 <select
                   aria-label={t("ui.addSite.routeLabel")}
